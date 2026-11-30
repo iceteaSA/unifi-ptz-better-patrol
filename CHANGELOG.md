@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.9.1](https://github.com/iceteaSA/unifi-ptz-better-patrol/compare/v1.9.0...v1.9.1) (2026-11-30)
+
+
+### Bug Fixes
+
+* stop goto re-issues against another controller and decide nadir hand-offs on the steepest sample ([#42](https://github.com/iceteaSA/unifi-ptz-better-patrol/issues/42)) ([dfaba4f](https://github.com/iceteaSA/unifi-ptz-better-patrol/commit/dfaba4fbb427c2ab08e6323d4a8010b9ab00f9e0))
+
 ## [1.9.0](https://github.com/iceteaSA/unifi-ptz-better-patrol/compare/v1.8.0...v1.9.0) (2026-11-27)
 
 
