@@ -23,6 +23,14 @@ api_get() {
       _LAST_BODY='{"steps":{"pan":35000,"tilt":16000,"zoom":0}}'
       case "$NADIR_MODE" in
         home-failure|home-only) _LAST_BODY='{"steps":{"pan":18362,"tilt":10914,"zoom":0}}' ;;
+        home-retry)
+          if (( FIELD_NOW >= 1002 )); then _LAST_BODY='{"steps":{"pan":18362,"tilt":10914,"zoom":0}}'; fi ;;
+        steepest)
+          if (( FIELD_NOW < 1005 )); then
+            _LAST_BODY='{"steps":{"pan":25774,"tilt":14169,"zoom":0}}'
+          else
+            _LAST_BODY='{"steps":{"pan":18362,"tilt":10914,"zoom":90}}'
+          fi ;;
         home|failure|malformed)
           if (( FIELD_NOW >= 1003 )); then
             _LAST_BODY='{"steps":{"pan":18362,"tilt":10914,"zoom":0}}'
@@ -48,6 +56,7 @@ api_get() {
 api_get_ptz_home() {
   printf 'home\n' >> "$NADIR_COUNTS"
   [[ "$NADIR_MODE" != home-failure ]] || return 1
+  if [[ "$NADIR_MODE" == home-retry ]] && (( FIELD_NOW == 1000 )); then return 1; fi
   printf '18362\t10914\t0\n'
 }
 
@@ -137,6 +146,8 @@ nadir_hold_probe() {
         priority|nomatch|newer|older|same-second|expire)
           FIELD_CONFIG=${FIELD_CONFIG%\}}',"cues":[{"camera_id":"fixed1","slot":2,"zones":["Past pole"],"hold_seconds":5}]}' ;;
       esac ;;
+    steepest)
+      FIELD_CONFIG='{"dwell_seconds":6,"ptz_settle_seconds":0,"nadir_handoff":{"tilt_min":14000,"sectors":[{"pan_min":25000,"pan_max":26000,"slot":4}]}}' ;;
   esac
   CUE_BODY=$(reacquire_fixture)
   NADIR_NEXT=$(reacquire_fixture 1006000)
@@ -160,12 +171,17 @@ nadir_parse_probe() {
 nadir_decision_probe() {
   local _LOG_LEVEL=3 cam_name=Overwatch
   local nadir_decided=0 nadir_sample_at=$1 nadir_pan=100 nadir_tilt=16000 nadir_zoom=0 nadir_tilt_min=15800
-  local -a nadir_ring=("995:100/16000/0") nadir_slots=() nadir_pan_mins=() nadir_pan_maxs=() cue_slots=()
+  local -a nadir_ring=() nadir_slots=() nadir_pan_mins=() nadir_pan_maxs=() cue_slots=()
   local nadir_cue_index=0 cue_pending=-1 cue_matched_at=0 cue_no_goto=1 nadir_event_cutoff=0
   if [[ -n "${2:-}" ]]; then
     nadir_pan=$2
     nadir_slots=(4 2); nadir_pan_mins=(34000 34000); nadir_pan_maxs=(36000 36000)
     [[ "${3:-}" != wrap ]] || nadir_pan_maxs=(1000 1000)
+  fi
+  if (( $# > 3 )); then
+    nadir_ring=("${@:4}")
+  elif (( nadir_sample_at > 0 )); then
+    nadir_ring=("$nadir_sample_at:$nadir_pan/$nadir_tilt/$nadir_zoom")
   fi
   CUE_NOW=1000
   _patrol_nadir_decide || true
@@ -175,7 +191,7 @@ nadir_decision_probe() {
 
 nadir_ring_probe() {
   local _LOG_LEVEL=3 cam_id=cam1 cam_name=Overwatch
-  local nadir_sampling=0 nadir_decided=0 nadir_sample_at=0 nadir_pan=0 nadir_tilt=0 nadir_zoom=0 nadir_tilt_min=15800
+  local nadir_home_known=0 nadir_decided=0 nadir_sample_at=0 nadir_pan=0 nadir_tilt=0 nadir_zoom=0 nadir_tilt_min=15800
   local nadir_home_pan="" nadir_home_tilt="" nadir_home_zoom=""
   local -a nadir_ring=() nadir_slots=()
   NADIR_COUNTS="$BATS_TEST_TMPDIR/ring"
@@ -184,6 +200,11 @@ nadir_ring_probe() {
   _patrol_nadir_wait
   _patrol_nadir_decide || true
   printf '__ring=%s\n' "${#nadir_ring[@]}"
+  local count=0 record
+  while IFS= read -r record; do
+    if [[ "$record" == home ]]; then count=$(( count + 1 )); fi
+  done < "$NADIR_COUNTS"
+  printf '__home_reads=%s\n' "$count"
 }
 
 nadir_config_probe() {

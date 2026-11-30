@@ -750,12 +750,13 @@ _patrol_parse_cues() {
 # These samples use caller scope and expire with the activity hold.
 _patrol_nadir_wait() {
   local fields pan tilt zoom round dp dt dz
-  if (( nadir_sampling == 0 )); then
-    nadir_sampling=1
-    fields=$(api_get_ptz_home "$cam_id") || fields=""
-    IFS=$'\t' read -r nadir_home_pan nadir_home_tilt nadir_home_zoom <<< "$fields"
-  fi
   for (( round=0; round<5; round++ )); do
+    if (( nadir_home_known == 0 )) && fields=$(api_get_ptz_home "$cam_id"); then
+      IFS=$'\t' read -r nadir_home_pan nadir_home_tilt nadir_home_zoom <<< "$fields"
+      if [[ "$nadir_home_pan" =~ ^[0-9]+$ && "$nadir_home_tilt" =~ ^[0-9]+$ && "$nadir_home_zoom" =~ ^[0-9]+$ ]]; then
+        nadir_home_known=1
+      fi
+    fi
     sleep 1
     api_get "/cameras/$cam_id/ptz/position" || continue
     [[ "$_LAST_HTTP_CODE" == 200 ]] || continue
@@ -766,7 +767,7 @@ _patrol_nadir_wait() {
         then @tsv else empty end
     ' <<< "$_LAST_BODY" 2>/dev/null) || continue
     IFS=$'\t' read -r pan tilt zoom <<< "$fields"
-    if [[ "$nadir_home_pan" =~ ^[0-9]+$ && "$nadir_home_tilt" =~ ^[0-9]+$ && "$nadir_home_zoom" =~ ^[0-9]+$ ]]; then
+    if (( nadir_home_known )); then
       dp=$(( pan - nadir_home_pan )); dt=$(( tilt - nadir_home_tilt )); dz=$(( zoom - nadir_home_zoom ))
       dp=${dp#-}; dt=${dt#-}; dz=${dz#-}
       if (( dp <= 200 && dt <= 200 && dz <= 30 )); then continue; fi
@@ -781,33 +782,42 @@ _patrol_nadir_wait() {
 _patrol_nadir_decide() {
   (( nadir_decided == 0 )) || return 1
   nadir_decided=1
-  local decision_now age sector lo hi
+  local decision_now age sector lo hi sample sample_at sample_age pan tilt zoom
+  local steepest_pan steepest_tilt=-1 steepest_zoom
   printf -v decision_now '%(%s)T' -1
   age=$(( decision_now - nadir_sample_at ))
   if (( _LOG_LEVEL >= 3 )); then log "$cam_name" "debug" "Nadir samples: ${nadir_ring[*]}"; fi
-  if (( nadir_sample_at == 0 || age < 0 || age > 15 )); then
+  for sample in "${nadir_ring[@]}"; do
+    IFS=':/' read -r sample_at pan tilt zoom <<< "$sample"
+    sample_age=$(( decision_now - sample_at ))
+    if (( sample_age < 0 || sample_age > 15 )); then continue; fi
+    if (( tilt > steepest_tilt || (tilt == steepest_tilt && sample_age <= age) )); then
+      steepest_pan=$pan; steepest_tilt=$tilt; steepest_zoom=$zoom; age=$sample_age
+    fi
+  done
+  if (( steepest_tilt < 0 )); then
     log "$cam_name" "debug" "Nadir hand-off skipped: no recent sample (age=${age}s)"
     return 1
   fi
-  if (( nadir_tilt < nadir_tilt_min )); then
-    log "$cam_name" "debug" "Nadir hand-off skipped: tilt $nadir_tilt below $nadir_tilt_min"
+  if (( steepest_tilt < nadir_tilt_min )); then
+    log "$cam_name" "debug" "Nadir hand-off skipped: tilt $steepest_tilt below $nadir_tilt_min"
     return 1
   fi
   for (( sector=0; sector<${#nadir_slots[@]}; sector++ )); do
     lo=${nadir_pan_mins[$sector]}; hi=${nadir_pan_maxs[$sector]}
-    if (( (lo <= hi && nadir_pan >= lo && nadir_pan <= hi) ||
-          (lo > hi && (nadir_pan >= lo || nadir_pan <= hi)) )); then
+    if (( (lo <= hi && steepest_pan >= lo && steepest_pan <= hi) ||
+          (lo > hi && (steepest_pan >= lo || steepest_pan <= hi)) )); then
       cue_pending=$nadir_cue_index
       cue_slots[nadir_cue_index]=${nadir_slots[$sector]}
       cue_matched_at=$decision_now
       cue_no_goto=0
       # Exclude the whole decision second; event starts use milliseconds.
       nadir_event_cutoff=$(( (decision_now + 1) * 1000 ))
-      log "$cam_name" "info" "Nadir hand-off: last pan $nadir_pan tilt $nadir_tilt zoom $nadir_zoom (${age}s ago) → slot ${nadir_slots[$sector]}"
+      log "$cam_name" "info" "Nadir hand-off: steepest pan $steepest_pan tilt $steepest_tilt zoom $steepest_zoom (${age}s ago) → slot ${nadir_slots[$sector]}"
       return 0
     fi
   done
-  log "$cam_name" "info" "Nadir crossing: last pan $nadir_pan tilt $nadir_tilt zoom $nadir_zoom (${age}s ago) — no sector; using cues"
+  log "$cam_name" "info" "Nadir crossing: steepest pan $steepest_pan tilt $steepest_tilt zoom $steepest_zoom (${age}s ago) — no sector; using cues"
   return 1
 }
 
@@ -1766,7 +1776,7 @@ patrol_camera() {
     local slot="${presets[$idx]}"
     local waited=0
     local hold_reason motion_only_seconds=0 hold_had_tracking=0
-    local nadir_sampling=0 nadir_decided=0 nadir_sample_at=0 nadir_pan=0 nadir_tilt=0 nadir_zoom=0
+    local nadir_home_known=0 nadir_decided=0 nadir_sample_at=0 nadir_pan=0 nadir_tilt=0 nadir_zoom=0
     local nadir_home_pan="" nadir_home_tilt="" nadir_home_zoom=""
     local -a nadir_ring=()
     local tracking_seconds=0 smart_seconds=0 motion_seconds=0 unknown_seconds=0

@@ -281,21 +281,21 @@ Set `camera_overrides.<ptz id>.nadir_handoff` for a trail that goes below the PT
 
 Invalid settings give one warning and disable only nadir hand-off.
 
-An empty `sectors` array selects logging-only mode. After a tracking poll, patrol samples position each second during the activity hold. It reads HomeView one time and ignores positions in its 200 pan, 200 tilt, and 30 zoom step limits. If a position read has an error, patrol keeps the last sample. Without these settings, patrol keeps its five-second sleep and makes no more requests.
+An empty `sectors` array selects logging-only mode. After a tracking poll, patrol samples position each second during the activity hold. If the HomeView read does not give valid coordinates, patrol tries again on the next sampling round. After a successful read, patrol skips positions within 200 pan, 200 tilt, and 30 zoom steps of HomeView. It does not read HomeView again during that hold. If a position read has an error, patrol keeps the last sample. Without these settings, patrol keeps its five-second sleep and makes no more requests for nadir hand-off.
 
-Patrol makes one decision after each tracking stretch, at the first readable poll without smart detection or tracking. A new tracking poll lets patrol make one more decision in the same activity hold. The sample must have an age of 15 seconds or less, with tilt at or above `tilt_min`. The first matching sector in config order wins. Range endpoints are included. Patrol also sends a goto when that slot was the last commanded slot, because tracking moved the PTZ.
+Patrol makes one decision after each tracking stretch, at the first readable poll without smart detection or tracking. A new tracking poll lets patrol make one more decision in the same activity hold. Of the last five samples, patrol uses the sample with the greatest tilt that is no more than 15 seconds old. If two samples have the same tilt, patrol uses the newest. The selected tilt must be at or above `tilt_min`. The first sector that contains the selected pan wins. Each range includes its endpoints. Patrol also sends a goto when that slot was the last commanded slot, because tracking moved the PTZ.
 
 The sector uses the usual cue acquisition, retry, and resume path. Its dwell uses `hold_seconds`. Its status is `cued`, with `cue_camera` set to `Nadir hand-off`. New PTZ activity uses the usual activity hold.
 
 A cue can stop the crossing hold only if its event starts after the decision second. Events from that second or earlier cannot pull the PTZ back to the entry side. This filter ends with the crossing hold, when a newer cue replaces it, or when that newer cue expires before its goto.
 
-If no sector matches, patrol logs `Nadir crossing` and runs the usual cue re-acquire poll. Empty sectors have the same result. Debug output includes the last five samples and the cause of a skipped decision.
+If no sector matches, patrol logs `Nadir crossing` and runs the usual cue re-acquire poll. Empty sectors have the same result. The hand-off and crossing logs show the selected sample. The `Tracking ended` log gives the live position and the latest sample, not the decision sample. Debug output includes the last five samples and the cause of a skipped decision.
 
 ```text
 Nadir hand-off: tilt_min=15800 sectors=0 (logging only)
 Tracking ended at pan 18362 tilt 10914 zoom 0 (last tracked pan 35000 tilt 16000 zoom 0 3s earlier)
-Nadir crossing: last pan 35000 tilt 16000 zoom 0 (3s ago) — no sector; using cues
-Nadir hand-off: last pan 35000 tilt 16000 zoom 0 (3s ago) → slot 3
+Nadir crossing: steepest pan 35000 tilt 16000 zoom 0 (3s ago) — no sector; using cues
+Nadir hand-off: steepest pan 35000 tilt 16000 zoom 0 (3s ago) → slot 3
 ```
 
 ### Patrol Schedule

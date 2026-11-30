@@ -142,8 +142,11 @@ Break these and the camera ends up in a wrong state that nothing corrects.
   If the home read fails, the manual-control hold rules stay.
 - Keep `nadir_handoff` only in camera overrides. Validate with the cue slot set at startup. Invalid settings disable only nadir hand-off.
 - After a tracking poll, use five one-second sleeps and plain position reads for each 5s charge. Keep sleep/request/jq counts unchanged without nadir settings.
-- Read HomeView one time for each hold. Skip samples in its 200/200/30-step limits. Keep the last sample on read errors. Limit the ring to five samples.
-- Decide before re-acquire, with readable state, no smart detection or tracking, sufficient tilt, and a sample age of 15 seconds or less. Set the decision flag to zero on tracking polls so a tracking gap cannot suppress the crossing.
+- Try the HomeView read again on later sampling rounds until it gives valid coordinates. Do not read HomeView again in that hold after success.
+- Skip samples in the 200/200/30-step HomeView limits. Keep the last sample on position read errors. Limit the ring to five samples.
+- Decide before re-acquire if the state is readable and smart detection and tracking are off.
+- Use the greatest tilt from samples no more than 15 seconds old for the tilt and sector checks. Use the newest sample if tilt is equal.
+- Reset the decision flag on tracking polls so a tracking gap does not prevent another decision.
 - Choose the first containing sector, with endpoints and wrap through zero. Use the cue goto/acquisition/retry/status/resume path. Send gotos also for the last commanded slot.
 - Keep the internal cue out of event matching, skip logs, startup lists and queries. Without real cues, keep event polls off.
 - Accept crossing cues only from after the decision second. Clear the cutoff on hold end, pending-cue expiry or normal-cue acceptance. Clear sample/decision state at each activity hold.

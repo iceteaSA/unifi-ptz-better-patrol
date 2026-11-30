@@ -46,7 +46,7 @@ load nadir_handoff_helper
   run nadir_hold_probe empty
   assert_contains "$output" 'Nadir hand-off: tilt_min=15800 sectors=0 (logging only)'
   assert_contains "$output" '__counts=jq home sleep1 position jq sleep1 position jq sleep1 position jq sleep1 position jq sleep1 position jq jq'
-  assert_contains "$output" 'Nadir crossing: last pan 35000 tilt 16000 zoom 0 (0s ago) — no sector; using cues'
+  assert_contains "$output" 'Nadir crossing: steepest pan 35000 tilt 16000 zoom 0 (0s ago) — no sector; using cues'
   assert_contains "$output" 'Activity hold ended after 5s (tracking 5s, smart 0s, motion 0s)'
 }
 
@@ -91,13 +91,39 @@ load nadir_handoff_helper
 
 @test "nadir logging-only crossing still runs reacquire" {
   run nadir_hold_probe cues
-  assert_contains "$output" 'Nadir crossing: last pan 35000 tilt 16000 zoom 0 (0s ago) — no sector; using cues'
+  assert_contains "$output" 'Nadir crossing: steepest pan 35000 tilt 16000 zoom 0 (0s ago) — no sector; using cues'
   assert_contains "$output" 'Tracking lost — Cue: Horsetrail Up person (Past pole) → slot 4'
 }
 
 @test "nadir home read failure skips no samples" {
   run nadir_hold_probe home-failure
   assert_contains "$output" 'last tracked pan 18362 tilt 10914 zoom 0 0s earlier'
+}
+
+@test "nadir retries a failed HomeView read and filters later HomeView samples" {
+  run nadir_hold_probe home-retry
+  assert_contains "$output" '__counts=jq home sleep1 position jq home sleep1 position jq sleep1 position jq sleep1 position jq sleep1 position jq jq'
+  assert_contains "$output" 'Nadir samples: 1001:35000/16000/0'
+  assert_not_contains "$output" ':18362/10914/0'
+  assert_contains "$output" 'Tracking ended at pan 18362 tilt 10914 zoom 0 (last tracked pan 35000 tilt 16000 zoom 0 4s earlier)'
+}
+
+@test "nadir uses the newest steepest sample despite a newer home-like position" {
+  run nadir_hold_probe steepest
+  assert_contains "$output" 'Tracking ended at pan 18362 tilt 10914 zoom 0 (last tracked pan 18362 tilt 10914 zoom 90 0s earlier)'
+  assert_contains "$output" 'Nadir hand-off: steepest pan 25774 tilt 14169 zoom 0 (1s ago) → slot 4'
+  assert_contains "$output" '__goto=4 now=1005 cue=1 source=Nadir hand-off'
+}
+
+@test "nadir skips with an age reason when all steep samples are too old" {
+  run nadir_decision_probe 984 35000 normal '982:35000/17000/10' '984:35000/16000/0'
+  assert_contains "$output" 'Nadir hand-off skipped: no recent sample (age=16s)'
+  assert_contains "$output" '__pending=-1 slot=-1 no_goto=1 cutoff=0'
+}
+
+@test "nadir rejects a stale higher tilt before choosing the best recent sample" {
+  run nadir_decision_probe 998 35000 normal '984:100/17000/10' '995:35000/16000/20' '998:35000/15000/0'
+  assert_contains "$output" 'Nadir hand-off: steepest pan 35000 tilt 16000 zoom 20 (5s ago) → slot 4'
 }
 
 @test "nadir old missing and future samples give no decision with a reason" {
@@ -114,11 +140,12 @@ load nadir_handoff_helper
   run nadir_ring_probe
   assert_contains "$output" 'Nadir samples: 1006:35000/16000/0 1007:35000/16000/0 1008:35000/16000/0 1009:35000/16000/0 1010:35000/16000/0'
   assert_contains "$output" '__ring=5'
+  assert_contains "$output" '__home_reads=1'
 }
 
 @test "nadir sector handoff uses the cue goto status hold and resume without cue polls" {
   run nadir_hold_probe handoff
-  assert_contains "$output" 'Nadir hand-off: last pan 35000 tilt 16000 zoom 0 (0s ago) → slot 4'
+  assert_contains "$output" 'Nadir hand-off: steepest pan 35000 tilt 16000 zoom 0 (0s ago) → slot 4'
   assert_contains "$output" '__goto=4 now=1005 cue=1 source=Nadir hand-off'
   assert_contains "$output" '__status=cued source=Nadir hand-off slot=4'
   assert_contains "$output" '__hold source=Nadir hand-off cutoff=1006000 slot=4'
@@ -140,12 +167,12 @@ load nadir_handoff_helper
 
 @test "nadir wrap sector contains the high side of zero" {
   run nadir_hold_probe wrap
-  assert_contains "$output" 'Nadir hand-off: last pan 35000 tilt 16000 zoom 0 (0s ago) → slot 4'
+  assert_contains "$output" 'Nadir hand-off: steepest pan 35000 tilt 16000 zoom 0 (0s ago) → slot 4'
 }
 
 @test "nadir unmatched sector logs crossing and uses reacquire" {
   run nadir_hold_probe nomatch
-  assert_contains "$output" 'Nadir crossing: last pan 35000 tilt 16000 zoom 0 (0s ago) — no sector; using cues'
+  assert_contains "$output" 'Nadir crossing: steepest pan 35000 tilt 16000 zoom 0 (0s ago) — no sector; using cues'
   assert_contains "$output" 'Tracking lost — Cue: Horsetrail Up person (Past pole) → slot 2'
 }
 
@@ -201,7 +228,7 @@ load nadir_handoff_helper
   for pan in 34000 35000 36000; do
     run nadir_decision_probe 985 "$pan"
     assert_contains "$output" '__pending=0 slot=4 no_goto=0 cutoff=1001000'
-    assert_contains "$output" "Nadir hand-off: last pan $pan tilt 16000 zoom 0 (15s ago) → slot 4"
+    assert_contains "$output" "Nadir hand-off: steepest pan $pan tilt 16000 zoom 0 (15s ago) → slot 4"
   done
 }
 
@@ -222,6 +249,6 @@ load nadir_handoff_helper
   assert_contains "$output" 'Nadir hand-off skipped: tilt 15000 below 15800'
   assert_contains "$output" '__goto=4 now=1015 cue=1 source=Nadir hand-off'
   local decisions=0 line
-  for line in "${lines[@]}"; do [[ "$line" != *'Nadir hand-off: last pan'* ]] || decisions=$(( decisions + 1 )); done
+  for line in "${lines[@]}"; do [[ "$line" != *'Nadir hand-off: steepest pan'* ]] || decisions=$(( decisions + 1 )); done
   [ "$decisions" -eq 1 ]
 }
