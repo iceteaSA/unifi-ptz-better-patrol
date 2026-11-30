@@ -112,3 +112,18 @@ load hold_homeview_helper
   assert_contains "$output" '__next_goto=0 now=1025 hold_reads=2 home_reads=2 expected=-1/-1/-1 acquisition=acquiring/0'
   assert_not_contains "$output" 'Manual control hold expired'
 }
+
+@test "early HomeView release does not use the old goto start in any manual hold path" {
+  local HOLD_RETRY_AFTER_RELEASE=1 origin slot
+  for origin in normal top home; do
+    slot=0
+    [[ "$origin" != top ]] || slot=4
+    run hold_patrol_probe "$origin"
+    assert_contains "$output" "__hold_start origin=$origin"
+    assert_contains "$output" 'Camera returned to its HomeView — ending manual hold'
+    assert_not_contains "$output" 'Outside goto envelope'
+    assert_contains "$output" 'Goto target not acquired — live pan=8500 tilt=10600 zoom=250'
+    assert_contains "$output" "__retry_goto=$slot failed=1"
+    assert_contains "$output" "Re-issued goto for slot $slot after failed execution"
+  done
+}

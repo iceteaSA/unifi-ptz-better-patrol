@@ -170,13 +170,15 @@ For example, `{"4": 45, "2": 15}` sets 45 seconds for slot 4 and 15 seconds for 
 
 For each slot, the settle window uses `ptz_settle_seconds`. Its maximum is half that slot's dwell (minimum 1 second). The poll interval is one third of that dwell. Its minimum is 2 seconds and its maximum is 5 seconds. Home-between-cycles uses the camera's `dwell_seconds`, settle window, and poll interval.
 
-Protect can send the camera to its HomeView after auto-tracking. For each drift check after target acquisition, patrol reads `/cameras/{id}/ptz/home` one time. The maximum difference from HomeView is 200 pan/tilt steps and 30 zoom steps. This maximum applies to each axis.
+Protect can send the camera to its HomeView after auto-tracking. When a position is off target, patrol reads `/cameras/{id}/ptz/home` one time. A position matches HomeView if it is within 200 pan, 200 tilt, and 30 zoom steps of it. After target acquisition, a match skips the manual hold and stops position checks until the next goto. During acquisition, a HomeView match can mean that Protect overrode the goto. The goto remains eligible for retry.
+
+During acquisition, patrol uses a live position no more than 30 seconds old as the goto start. If the live tilt is more than 200 steps outside the range from start to target, or zoom is more than 30 steps outside that range, patrol logs `Outside goto envelope` and checks for external control instead of retrying. Pan is not used because it can wrap through zero. Patrol can still retry if the position is within these limits or if the start is unknown.
 
 Before a failed-goto retry, patrol checks this PTZ's smart events that started in the last 120 seconds. An open event, or one that ended in the last 10 seconds, holds patrol instead of pulling the camera off its subject. All event types count, including face-only events with no active zone. The status is `holding_activity`. Patrol checks again at each poll and limits the hold with `max_smart_wait` (`0` has no limit).
 
 Patrol logs `Goto target not acquired — own smart event (<types>) open; holding instead of re-issuing` once for the hold. When the event clears or the hold reaches its limit, patrol checks the camera position again at the next poll. A retry follows only if the camera is still away from its target. The events API filters on event start, so an own event that started more than 120 seconds ago no longer holds patrol. An event request or parse error logs one warning and keeps the previous retry behaviour. Polls without a pending retry make no extra request.
 
-Patrol then skips the manual-control hold and stops position checks until the next goto. If patrol cannot read HomeView, or its data is invalid, the usual drift rules apply. Patrol also skips this hold when you push Home in the Protect app: it counts as camera-initiated movement.
+If patrol cannot read HomeView, it cannot identify a HomeView return. After target acquisition, pushing Home in the Protect app has the same effect as a camera-initiated HomeView return.
 
 If a manual-control hold starts while the camera is still away from HomeView, patrol keeps the HomeView coordinates from that drift check. During the hold, it reads the position every 5 seconds if those coordinates are known. Two consecutive reads within the same per-axis limits end the hold early. Patrol logs `Camera returned to its HomeView — ending manual hold` and clears the old target before normal checks resume. A failed or invalid position read resets the count and keeps the hold. An unknown HomeView keeps the full hold, with no position reads during it. This rule handles short auto-tracking starts that Protect returns to HomeView after its tracking timeout, even without a confirmed smart detection. A manual joystick move does not cause that return. If you push Home in the Protect app during a hold, the hold also ends after about 10 seconds. Move the camera again to start a new hold.
 
@@ -279,21 +281,21 @@ Set `camera_overrides.<ptz id>.nadir_handoff` for a trail that goes below the PT
 
 Invalid settings give one warning and disable only nadir hand-off.
 
-An empty `sectors` array selects logging-only mode. After a tracking poll, patrol samples position each second during the activity hold. It reads HomeView one time and ignores positions in its 200 pan, 200 tilt, and 30 zoom step limits. If a position read has an error, patrol keeps the last sample. Without these settings, patrol keeps its five-second sleep and makes no more requests.
+An empty `sectors` array selects logging-only mode. After a tracking poll, patrol samples position each second during the activity hold. If the HomeView read does not give valid coordinates, patrol tries again on the next sampling round. After a successful read, patrol skips positions within 200 pan, 200 tilt, and 30 zoom steps of HomeView. It does not read HomeView again during that hold. If a position read has an error, patrol keeps the last sample. Without these settings, patrol keeps its five-second sleep and makes no more requests for nadir hand-off.
 
-Patrol makes one decision after each tracking stretch, at the first readable poll without smart detection or tracking. A new tracking poll lets patrol make one more decision in the same activity hold. The sample must have an age of 15 seconds or less, with tilt at or above `tilt_min`. The first matching sector in config order wins. Range endpoints are included. Patrol also sends a goto when that slot was the last commanded slot, because tracking moved the PTZ.
+Patrol makes one decision after each tracking stretch, at the first readable poll without smart detection or tracking. A new tracking poll lets patrol make one more decision in the same activity hold. Of the last five samples, patrol uses the sample with the greatest tilt that is no more than 15 seconds old. If two samples have the same tilt, patrol uses the newest. The selected tilt must be at or above `tilt_min`. The first sector that contains the selected pan wins. Each range includes its endpoints. Patrol also sends a goto when that slot was the last commanded slot, because tracking moved the PTZ.
 
 The sector uses the usual cue acquisition, retry, and resume path. Its dwell uses `hold_seconds`. Its status is `cued`, with `cue_camera` set to `Nadir hand-off`. New PTZ activity uses the usual activity hold.
 
 A cue can stop the crossing hold only if its event starts after the decision second. Events from that second or earlier cannot pull the PTZ back to the entry side. This filter ends with the crossing hold, when a newer cue replaces it, or when that newer cue expires before its goto.
 
-If no sector matches, patrol logs `Nadir crossing` and runs the usual cue re-acquire poll. Empty sectors have the same result. Debug output includes the last five samples and the cause of a skipped decision.
+If no sector matches, patrol logs `Nadir crossing` and runs the usual cue re-acquire poll. Empty sectors have the same result. The hand-off and crossing logs show the selected sample. The `Tracking ended` log gives the live position and the latest sample, not the decision sample. Debug output includes the last five samples and the cause of a skipped decision.
 
 ```text
 Nadir hand-off: tilt_min=15800 sectors=0 (logging only)
 Tracking ended at pan 18362 tilt 10914 zoom 0 (last tracked pan 35000 tilt 16000 zoom 0 3s earlier)
-Nadir crossing: last pan 35000 tilt 16000 zoom 0 (3s ago) — no sector; using cues
-Nadir hand-off: last pan 35000 tilt 16000 zoom 0 (3s ago) → slot 3
+Nadir crossing: steepest pan 35000 tilt 16000 zoom 0 (3s ago) — no sector; using cues
+Nadir hand-off: steepest pan 35000 tilt 16000 zoom 0 (3s ago) → slot 3
 ```
 
 ### Patrol Schedule
@@ -584,8 +586,8 @@ The Protect API doesn't expose a "camera is being controlled" flag. Detection us
 
 1. After each `goto`, the patrol waits for the settle window (`ptz_settle_seconds`) to let the motor reach its target. Motor-induced motion during this window is filtered out to prevent false triggers.
 2. During the dwell period, the patrol polls at adaptive intervals (`min(5, dwell/3)` seconds, 2s floor) and compares the live pan/tilt/zoom position against the expected preset values.
-3. Patrol first checks two position reads at the target, one after the other. Then drift above a threshold starts a confirmation check (pan: 200 steps, tilt: 200 steps, zoom: 30 steps). A position at HomeView is not manual control. The camera completes its dwell without more position checks.
-4. Other drift must continue for two polls before patrol starts a hold for `manual_control_hold_seconds`. If patrol cannot read HomeView, the same confirmation rule applies.
+3. During acquisition, an off-target reading can trigger a retry. If tilt or zoom is outside the goto range and the position does not match HomeView, patrol checks for external control instead.
+4. After two consecutive reads at the target, drift above a threshold starts an external-control check (pan: 200 steps, tilt: 200 steps, zoom: 30 steps). A position at HomeView ends position checks for that dwell. Otherwise, drift must continue for two polls before patrol starts a hold for `manual_control_hold_seconds`.
 5. For the home position (which has no preset data), the live position is sampled after the settle window as the baseline.
 
 This catches manual control on **all three axes** — pan, tilt, and zoom — including control from the Protect app, which doesn't trigger `isMotionDetected` for pan/tilt moves. No additional hardware or Home Assistant integration required.

@@ -9,6 +9,64 @@ setup() {
   PATROL_MODE=""
 }
 
+api_get_ptz_home() { printf '18362\t10914\t0\n'; }
+
+@test "slot 3 tracker excursion starts a manual hold without re-issuing" {
+  PTZ_READS=(
+    $'18362\t10914\t0' $'18362\t10914\t0'
+    $'25689\t9252\t89' $'25689\t9252\t89'
+  )
+  run patrol_probe 30 envelope-tracker
+
+  local warning='[WARN] [Overwatch] Outside goto envelope — live pan=25689 tilt=9252 zoom=89, start pan=18362 tilt=10914 zoom=0, target pan=24619 tilt=9999 zoom=0; patrol will not re-issue'
+  assert_contains "$output" "$warning"
+  assert_not_contains "${output#*"$warning"}" 'Outside goto envelope'
+  assert_contains "$output" 'External control detected — holding patrol for 120s'
+  assert_contains "$output" '__hold_gotos=1 failed=0 home=18362/10914/0'
+}
+
+@test "acquiring HomeView match takes precedence over the goto envelope" {
+  run external_probe $'18562\t10714\t30' 24619 9999 0 acquiring 1 21000/10000/80
+
+  assert_contains "$output" '__external_status=1 magnitude=6057 reads=1 goto_failed=1 acquisition=acquiring/0'
+  assert_contains "$output" 'Goto target not acquired — live pan=18562 tilt=10714 zoom=30'
+}
+
+@test "acquiring zoom-only excursion is drift, not failed execution" {
+  run external_probe $'24619\t9999\t31' 24619 9999 0 acquiring 1 18362/10914/0
+
+  assert_contains "$output" '__external_status=0 magnitude=31 reads=1 goto_failed=0 acquisition=acquiring/0'
+  assert_contains "$output" 'PTZ drift detected: zoom(0→31)'
+}
+
+@test "acquiring tilt-only excursion is drift, not failed execution" {
+  run external_probe $'24619\t11115\t0' 24619 9999 0 acquiring 1 18362/10914/0
+
+  assert_contains "$output" '__external_status=0 magnitude=1116 reads=1 goto_failed=0 acquisition=acquiring/0'
+  assert_contains "$output" 'PTZ drift detected: tilt(9999→11115)'
+}
+
+@test "acquiring excursion with unknown start remains a failed goto" {
+  run external_probe $'25689\t9252\t89' 24619 9999 0 acquiring 1
+
+  assert_contains "$output" '__external_status=1 magnitude=1070 reads=1 goto_failed=1 acquisition=acquiring/0'
+  assert_contains "$output" 'Goto target not acquired — live pan=25689 tilt=9252 zoom=89'
+}
+
+goto_start_probe() {
+  local last_goto_ts=1000 goto_start=""
+  local _LAST_LIVE_POSITION=18362/10914/0 _LAST_LIVE_POSITION_TS=$1
+  _patrol_record_goto_start
+  printf '__goto_start=%s pending=%s\n' "${goto_start:-unknown}" "${_LAST_LIVE_POSITION:-empty}"
+}
+
+@test "goto start reuses a position no more than thirty seconds old only once" {
+  run goto_start_probe 970
+  assert_contains "$output" '__goto_start=18362/10914/0 pending=empty'
+  run goto_start_probe 969
+  assert_contains "$output" '__goto_start=unknown pending=empty'
+}
+
 @test "off-target acquiring position is a failed goto, not external control" {
   run external_probe $'7200\t10400\t97' 11600 10400 97 acquiring 0
 
@@ -46,12 +104,12 @@ setup() {
 }
 
 @test "partial goto at 8800 is not external control" {
-  run external_probe $'8800\t10400\t97' 11600 10400 97 acquiring 0
+  run external_probe $'8800\t10200\t67' 11600 10400 97 acquiring 0 7100/10400/97
 
   [ "$status" -eq 1 ]
   assert_contains "$output" "__external_status=1"
   assert_contains "$output" "goto_failed=1"
-  assert_not_contains "$output" "PTZ drift detected"
+  assert_contains "$output" 'Goto target not acquired — live pan=8800 tilt=10200 zoom=67'
 }
 
 @test "uncommanded drift remains external control" {

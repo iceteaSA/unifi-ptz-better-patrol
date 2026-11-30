@@ -55,6 +55,12 @@ api_post_with_retry() {
       printf '__patrol_started=1 settle_calls=%s now=%s\n' "$PATROL_SETTLE_CALLS" "$PATROL_FAKE_NOW" >&2
       exit 0
     fi
+  elif [[ "$PATROL_MODE" == envelope-* ]]; then
+    PATROL_GOTO_COUNT=$(( PATROL_GOTO_COUNT + 1 ))
+    if (( PATROL_GOTO_COUNT >= 2 )); then
+      printf '__unexpected_goto=%s\n' "${1##*/}" >&2
+      exit 98
+    fi
   elif [[ "$PATROL_MODE" == "failed-goto" ]]; then
     PATROL_GOTO_COUNT=$(( PATROL_GOTO_COUNT + 1 ))
     if [[ "$1" == */goto/1 ]] && (( PATROL_GOTO_COUNT >= 3 )); then
@@ -98,11 +104,14 @@ api_get() {
 sleep() {
   if [[ -n "$PATROL_MODE" ]]; then
     PATROL_SLEEP_COUNT=$(( PATROL_SLEEP_COUNT + 1 ))
-    if [[ "$PATROL_MODE" == settle-* ]]; then
+    if [[ "$PATROL_MODE" == settle-* || "$PATROL_MODE" == envelope-* ]]; then
       PATROL_FAKE_NOW=$(( PATROL_FAKE_NOW + ${1:-1} ))
     fi
     if (( external_control_until > 0 )); then
       printf '__external_hold=1\n'
+      if [[ "$PATROL_MODE" == envelope-* ]]; then
+        printf '__hold_gotos=%s failed=%s home=%s/%s/%s\n' "$PATROL_GOTO_COUNT" "$_LAST_GOTO_FAILED" "$hold_home_pan" "$hold_home_tilt" "$hold_home_zoom"
+      fi
       exit 0
     fi
     if [[ "$PATROL_MODE" != settle-* ]] && (( PATROL_SLEEP_COUNT > 20 )); then
@@ -118,7 +127,7 @@ sleep() {
 }
 
 date() {
-  if [[ "$PATROL_MODE" == settle-* ]]; then
+  if [[ "$PATROL_MODE" == settle-* || "$PATROL_MODE" == envelope-* ]]; then
     printf '%s\n' "$PATROL_FAKE_NOW"
   else
     command date "$@"
@@ -140,6 +149,8 @@ get_camera_config() {
 api_get_preset_positions() {
   if [[ "$PATROL_MODE" == "failed-goto" ]]; then
     printf '[{"slot":1,"name":"Preset 1","pan":7100,"tilt":10400,"zoom":97},{"slot":2,"name":"Preset 2","pan":11600,"tilt":10400,"zoom":97}]\n'
+  elif [[ "$PATROL_MODE" == envelope-* ]]; then
+    printf '[{"slot":3,"name":"Preset 3","pan":24619,"tilt":9999,"zoom":0},{"slot":4,"name":"Preset 4","pan":11600,"tilt":10400,"zoom":100}]\n'
   else
     printf '[{"slot":1,"name":"Preset 1","pan":11600,"tilt":10400,"zoom":100},{"slot":2,"name":"Preset 2","pan":11600,"tilt":10400,"zoom":100}]\n'
   fi
@@ -153,7 +164,7 @@ external_probe() {
 
   is_externally_controlled cam-1 Overwatch 0 0 \
     "$expected_pan" "$expected_tilt" "$expected_zoom" \
-    "$acquisition_state" "$acquisition_streak"
+    "$acquisition_state" "$acquisition_streak" "${7:-}"
   local rc=$?
   local reads
   reads=$(ptz_reads_consumed)
@@ -217,6 +228,9 @@ patrol_probe() {
   ptz_queue_prepare
 
   local discovery_json='{"id":"cam-1","name":"Overwatch","presets":[{"slot":1},{"slot":2}]}'
+  if [[ "$PATROL_MODE" == envelope-* ]]; then
+    discovery_json='{"id":"cam-1","name":"Overwatch","presets":[{"slot":3},{"slot":4}]}'
+  fi
   patrol_camera cam-1 Overwatch "$discovery_json"
   local rc=$?
   printf '\n__patrol_status=%s gotos=%s sleeps=%s\n' \
