@@ -27,6 +27,11 @@ is_externally_controlled() {
 }
 
 api_get() {
+  if (( ${HOLD_RETRY_AFTER_RELEASE:-0} )) && [[ "$1" == /events\?* ]]; then
+    _LAST_HTTP_CODE=200
+    _LAST_BODY='[]'
+    return 0
+  fi
   [[ "$1" == /cameras/cam-1/ptz/home ]] || return 99
   local count
   IFS= read -r count < "$HOLD_HOME_READS_FILE"
@@ -63,7 +68,7 @@ api_post_with_retry() {
   printf '__goto=%s now=%s\n' "${1##*/}" "$FIELD_NOW" >&2
   local limit=2
   [[ "$HOLD_ORIGIN" != home ]] || limit=4
-  if (( FIELD_GOTOS >= limit )); then
+  if (( FIELD_GOTOS == limit )); then
     local position_reads home_reads
     IFS= read -r position_reads < "$HOLD_POSITION_READS_FILE"
     IFS= read -r home_reads < "$HOLD_HOME_READS_FILE"
@@ -71,7 +76,10 @@ api_post_with_retry() {
     printf '__next_goto=%s now=%s hold_reads=%s home_reads=%s expected=%s/%s/%s acquisition=%s/%s\n' \
       "${1##*/}" "$FIELD_NOW" "$position_reads" "$home_reads" \
       "$expected_pan" "$expected_tilt" "$expected_zoom" "$acquisition_state" "$acquisition_streak" >&2
-    exit 0
+    (( ${HOLD_RETRY_AFTER_RELEASE:-0} )) || exit 0
+  elif (( ${HOLD_RETRY_AFTER_RELEASE:-0} && FIELD_GOTOS > limit )); then
+    if (( goto_retry_count == 0 )); then exit 98; fi
+    printf '__retry_goto=%s failed=%s\n' "${1##*/}" "$_LAST_GOTO_FAILED" >&2
   fi
   _LAST_HTTP_CODE=200
 }
@@ -87,6 +95,7 @@ log() {
 }
 
 sleep() {
+  if (( ${HOLD_RETRY_AFTER_RELEASE:-0} && ${goto_retry_count:-0} > 0 )); then exit 0; fi
   FIELD_NOW=$(( FIELD_NOW + $1 ))
   if (( FIELD_NOW > 1500 )); then exit 99; fi
 }
@@ -117,6 +126,9 @@ hold_patrol_probe() {
       PTZ_READS=("$HOLD_HERE" "$HOLD_HERE" "$HOLD_HERE" "$HOLD_HERE" "$HOLD_HERE" "$HOLD_HERE" "$HOLD_HERE" "$HOLD_HERE" "$HOLD_HERE" "$HOLD_HERE" "$HOLD_HERE" "$HOLD_OFF" "$HOLD_OFF")
       ;;
   esac
+  if (( ${HOLD_RETRY_AFTER_RELEASE:-0} )); then
+    PTZ_READS+=($'8500\t10600\t250')
+  fi
   hold_files_prepare
   _STATUS_WEBHOOK_URL=https://example.invalid/status
   field_probe "$config" 99

@@ -26,6 +26,7 @@ source "$SCRIPT_DIR/discover.sh"
 #   $9  acquisition_streak (consecutive samples at target)
 #   $10 goto_start (pan/tilt/zoom in steps, empty if unknown)
 #
+# Updates _LAST_LIVE_POSITION and _LAST_LIVE_POSITION_TS in the caller's scope.
 # Returns 0 (true) if external control is detected.
 is_externally_controlled() {
   local cam_id=$1
@@ -1225,6 +1226,7 @@ _patrol_home_dwell() {
         # and zoom's different motor-step scales while rejecting convergence.
         if (( home_drift_streak > 0 && _LAST_DRIFT_MAGNITUDE * 4 >= home_previous_drift * 3 )); then
           external_control_until=$(( $(date +%s) + manual_hold ))
+          _LAST_LIVE_POSITION=""
           hold_home_pan=${_LAST_HOME_PAN:--1}; hold_home_tilt=${_LAST_HOME_TILT:--1}; hold_home_zoom=${_LAST_HOME_ZOOM:--1}
           hold_home_streak=0
           acquisition_state="acquiring"
@@ -1268,6 +1270,7 @@ _patrol_home_dwell() {
 
     # Check for motion/tracking (with motor-induced motion filtering)
     if (( activity_active )); then
+      _LAST_LIVE_POSITION=""
       log "$cam_name" "info" "Activity during home dwell — holding"
       return 1
     fi
@@ -1716,6 +1719,7 @@ patrol_camera() {
       if (( external_controlled == 0 )); then
         if (( top_drift_streak > 0 && _LAST_DRIFT_MAGNITUDE * 4 >= top_previous_drift * 3 )); then
           external_control_until=$(( $(date +%s) + manual_hold ))
+          _LAST_LIVE_POSITION=""
           hold_home_pan=${_LAST_HOME_PAN:--1}; hold_home_tilt=${_LAST_HOME_TILT:--1}; hold_home_zoom=${_LAST_HOME_ZOOM:--1}
           hold_home_streak=0
           acquisition_state="acquiring"
@@ -1783,6 +1787,7 @@ patrol_camera() {
     # First iteration uses the already-fetched top_state; subsequent iterations
     # fetch fresh state since the camera may have moved during the sleep.
     if (( activity_active )); then
+      _LAST_LIVE_POSITION=""
       _patrol_status_activity 1 "$_LAST_ACTIVITY_KNOWN" "$now"
     fi
     while (( activity_active )); do
@@ -1797,7 +1802,6 @@ patrol_camera() {
       fi
       if [[ "$hold_reason" == tracking ]]; then
         hold_had_tracking=1
-        _LAST_LIVE_POSITION=""
         nadir_decided=0
       fi
       if (( waited == 0 )); then
@@ -2073,6 +2077,7 @@ patrol_camera() {
         if (( external_controlled == 0 )); then
           if (( dwell_drift_streak > 0 && _LAST_DRIFT_MAGNITUDE * 4 >= dwell_previous_drift * 3 )); then
             external_control_until=$(( $(date +%s) + manual_hold ))
+            _LAST_LIVE_POSITION=""
             hold_home_pan=${_LAST_HOME_PAN:--1}; hold_home_tilt=${_LAST_HOME_TILT:--1}; hold_home_zoom=${_LAST_HOME_ZOOM:--1}
             hold_home_streak=0
             acquisition_state="acquiring"
@@ -2125,6 +2130,7 @@ patrol_camera() {
       # control since motor movement triggers the motion sensor).
       # Pass last_goto_ts + settle_seconds so motor-induced motion is filtered.
       if (( activity_active )); then
+        _LAST_LIVE_POSITION=""
         log "$cam_name" "info" "Activity during dwell — holding"
         dwell_interrupted=1
         break
