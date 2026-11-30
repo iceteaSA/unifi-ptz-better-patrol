@@ -11,9 +11,8 @@ source "$SCRIPT_DIR/discover.sh"
 
 # Detect if someone else is controlling the camera (not us).
 #
-# Strategy: after a successful goto, require two consecutive live positions at
-# the commanded target before drift can mean external control.  A position
-# away from an unacquired target is unresolved command execution, not drift.
+# Require two consecutive reads at the target before treating ordinary drift as
+# external control. A position outside the goto's tilt or zoom range is an exception.
 #
 # Arguments:
 #   $1  cam_id
@@ -25,6 +24,7 @@ source "$SCRIPT_DIR/discover.sh"
 #   $7  expected_zoom  (steps, -1 = unknown)
 #   $8  acquisition_state  (acquiring|acquired|none)
 #   $9  acquisition_streak (consecutive samples at target)
+#   $10 goto_start (pan/tilt/zoom in steps, empty if unknown)
 #
 # Returns 0 (true) if external control is detected.
 is_externally_controlled() {
@@ -37,6 +37,7 @@ is_externally_controlled() {
   local expected_zoom=$7
   local acquisition_state=${8:-none}
   local acquisition_streak=${9:-0}
+  local goto_start=${10:-}
   _LAST_DRIFT_MAGNITUDE=0
   _LAST_GOTO_FAILED=0
   _LAST_AT_HOMEVIEW=0
@@ -61,9 +62,12 @@ is_externally_controlled() {
   IFS=$'\t' read -r live_pan live_tilt live_zoom <<< "$(api_get_ptz_position "$cam_id")"
 
   if [[ ! "$live_pan" =~ ^[0-9]+$ || ! "$live_tilt" =~ ^[0-9]+$ || ! "$live_zoom" =~ ^[0-9]+$ ]]; then
+    _LAST_LIVE_POSITION=""
     # Failed to read — fail-safe, don't flag as external
     return 1
   fi
+  _LAST_LIVE_POSITION="$live_pan/$live_tilt/$live_zoom"
+  _LAST_LIVE_POSITION_TS=$now
 
   # Compare each axis.  Thresholds in motor steps:
   #   pan:  200 steps (~1-2 degrees, depends on model)
@@ -105,26 +109,9 @@ is_externally_controlled() {
 
   log "$cam_name" "debug" "PTZ check: pan=${live_pan}/${expected_pan} tilt=${live_tilt}/${expected_tilt} zoom=${live_zoom}/${expected_zoom}"
 
-  if [[ "$acquisition_state" == "acquiring" ]]; then
-    if (( target_axes > 0 && at_target == 1 )); then
-      acquisition_streak=$(( acquisition_streak + 1 ))
-      if (( acquisition_streak >= 2 )); then
-        acquisition_state="acquired"
-        log "$cam_name" "debug" "Goto target acquired after ${acquisition_streak} consecutive position reads"
-      fi
-    else
-      acquisition_streak=0
-      _LAST_GOTO_FAILED=1
-      log "$cam_name" "warn" "Goto target not acquired — live pan=$live_pan tilt=$live_tilt zoom=$live_zoom, target pan=$expected_pan tilt=$expected_tilt zoom=$expected_zoom"
-    fi
-    _LAST_ACQUISITION_STATE=$acquisition_state
-    _LAST_ACQUISITION_STREAK=$acquisition_streak
-    return 1
-  fi
-
+  local at_homeview=0
   if [[ -n "$drifted" ]]; then
-    log "$cam_name" "info" "PTZ drift detected: ${drifted}"
-    local home_fields="" home_pan home_tilt home_zoom
+    local home_fields home_pan home_tilt home_zoom
     if home_fields=$(api_get_ptz_home "$cam_id"); then
       IFS=$'\t' read -r home_pan home_tilt home_zoom <<< "$home_fields"
       if [[ "$home_pan" =~ ^[0-9]+$ && "$home_tilt" =~ ^[0-9]+$ && "$home_zoom" =~ ^[0-9]+$ ]]; then
@@ -133,16 +120,71 @@ is_externally_controlled() {
         tilt_diff=$(( live_tilt - home_tilt )); tilt_diff=${tilt_diff#-}
         zoom_diff=$(( live_zoom - home_zoom )); zoom_diff=${zoom_diff#-}
         if (( pan_diff <= pan_thresh && tilt_diff <= tilt_thresh && zoom_diff <= zoom_thresh )); then
-          log "$cam_name" "info" "Camera returned to its HomeView — not manual control"
-          _LAST_AT_HOMEVIEW=1
-          return 1
+          at_homeview=1
         fi
       fi
+    fi
+  fi
+
+  if [[ "$acquisition_state" == "acquiring" ]]; then
+    if (( target_axes > 0 && at_target == 1 )); then
+      acquisition_streak=$(( acquisition_streak + 1 ))
+      if (( acquisition_streak >= 2 )); then
+        acquisition_state="acquired"
+        log "$cam_name" "debug" "Goto target acquired after ${acquisition_streak} consecutive position reads"
+      fi
+      _LAST_ACQUISITION_STATE=$acquisition_state
+      _LAST_ACQUISITION_STREAK=$acquisition_streak
+      return 1
+    fi
+
+    _LAST_ACQUISITION_STREAK=0
+    local outside_envelope=0 start_pan start_tilt start_zoom
+    if (( at_homeview == 0 )) && [[ -n "$goto_start" ]]; then
+      IFS=/ read -r start_pan start_tilt start_zoom <<< "$goto_start"
+      # Pan can wrap. Only tilt and zoom have a bounded path between the endpoints.
+      if (( (expected_tilt >= 0 &&
+              ((live_tilt + tilt_thresh < start_tilt && live_tilt + tilt_thresh < expected_tilt) ||
+               (live_tilt - tilt_thresh > start_tilt && live_tilt - tilt_thresh > expected_tilt))) ||
+            (expected_zoom >= 0 &&
+              ((live_zoom + zoom_thresh < start_zoom && live_zoom + zoom_thresh < expected_zoom) ||
+               (live_zoom - zoom_thresh > start_zoom && live_zoom - zoom_thresh > expected_zoom))) )); then
+        outside_envelope=1
+      fi
+    fi
+    if (( outside_envelope == 0 )); then
+      _LAST_GOTO_FAILED=1
+      log "$cam_name" "warn" "Goto target not acquired — live pan=$live_pan tilt=$live_tilt zoom=$live_zoom, target pan=$expected_pan tilt=$expected_tilt zoom=$expected_zoom"
+      return 1
+    fi
+    if (( ${_LAST_GOTO_ENVELOPE_WARNED:-0} == 0 )); then
+      log "$cam_name" "warn" "Outside goto envelope — live pan=$live_pan tilt=$live_tilt zoom=$live_zoom, start pan=$start_pan tilt=$start_tilt zoom=$start_zoom, target pan=$expected_pan tilt=$expected_tilt zoom=$expected_zoom; patrol will not re-issue"
+      _LAST_GOTO_ENVELOPE_WARNED=1
+    fi
+  fi
+
+  if [[ -n "$drifted" ]]; then
+    log "$cam_name" "info" "PTZ drift detected: ${drifted}"
+    if (( at_homeview )); then
+      log "$cam_name" "info" "Camera returned to its HomeView — not manual control"
+      _LAST_AT_HOMEVIEW=1
+      return 1
     fi
     return 0
   fi
 
   return 1
+}
+
+# Keep the sample fixed for this goto. Do not use it again after the camera moves.
+_patrol_record_goto_start() {
+  local age=$(( last_goto_ts - ${_LAST_LIVE_POSITION_TS:-0} ))
+  goto_start=""
+  if (( age >= 0 && age <= 30 )); then
+    goto_start=${_LAST_LIVE_POSITION:-}
+  fi
+  _LAST_LIVE_POSITION=""
+  _LAST_GOTO_ENVELOPE_WARNED=0
 }
 
 # Wait for the camera to finish a prior movement before the first patrol goto.
@@ -182,6 +224,8 @@ _patrol_wait_for_camera_settle() {
         if (( pan_diff <= pan_thresh && tilt_diff <= tilt_thresh && zoom_diff <= zoom_thresh )); then
           now=$(date +%s)
           elapsed=$(( now - start_ts ))
+          _LAST_LIVE_POSITION="$live_pan/$live_tilt/$live_zoom"
+          _LAST_LIVE_POSITION_TS=$now
           log "$cam_name" "info" "Camera settled before patrol start after ${elapsed}s"
           return 0
         fi
@@ -292,6 +336,7 @@ _patrol_reissue_failed_goto() {
   case "$code" in
     200|204)
       last_goto_ts=$(date +%s)
+      _patrol_record_goto_start
       acquisition_state="acquiring"
       acquisition_streak=0
       log "$cam_name" "warn" "Re-issued goto for slot $slot after failed execution (attempt ${goto_retry_count}/${retry_limit}, HTTP $code)"
@@ -1017,7 +1062,7 @@ _patrol_refresh_camera_name() {
 # Reads/writes these caller-scope variables directly (not local to this
 # function, shared via bash dynamic scoping):
 #   last_goto_ts expected_pan expected_tilt expected_zoom
-#   acquisition_state acquisition_streak
+#   acquisition_state acquisition_streak goto_start
 #   tracking_enabled external_control_until cam_name protect_name cue_pending
 #   hold_home_pan hold_home_tilt hold_home_zoom hold_home_streak
 #
@@ -1039,6 +1084,8 @@ _patrol_home_dwell() {
 
   log "$cam_name" "info" "→ Home (between cycles) [HTTP $hbc_code]"
   last_goto_ts=$(date +%s)
+  goto_start=""
+  _LAST_LIVE_POSITION=""
   # Home position has no preset data — establish a stable live baseline after settle.
   expected_pan=-1; expected_tilt=-1; expected_zoom=-1
   last_commanded_slot=-1
@@ -1091,6 +1138,8 @@ _patrol_home_dwell() {
       local sample_pan sample_tilt sample_zoom
       IFS=$'\t' read -r sample_pan sample_tilt sample_zoom <<< "$(api_get_ptz_position "$cam_id")"
       if [[ "$sample_pan" =~ ^[0-9]+$ && "$sample_tilt" =~ ^[0-9]+$ && "$sample_zoom" =~ ^[0-9]+$ ]]; then
+        _LAST_LIVE_POSITION="$sample_pan/$sample_tilt/$sample_zoom"
+        _LAST_LIVE_POSITION_TS=$now
         if (( home_sample_valid == 1 )); then
           local sample_pan_diff=$(( sample_pan - home_sample_pan ))
           local sample_tilt_diff=$(( sample_tilt - home_sample_tilt ))
@@ -1118,6 +1167,7 @@ _patrol_home_dwell() {
         home_sample_valid=1
       else
         home_sample_valid=0
+        _LAST_LIVE_POSITION=""
       fi
     fi
 
@@ -1129,6 +1179,7 @@ _patrol_home_dwell() {
     fi
     _patrol_refresh_camera_name
     if (( _LAST_TRACKING_ACTIVE == 1 )); then
+      _LAST_LIVE_POSITION=""
       expected_pan=-1; expected_tilt=-1; expected_zoom=-1
       acquisition_state="acquiring"
       acquisition_streak=0
@@ -1150,7 +1201,7 @@ _patrol_home_dwell() {
     # Skip when live auto-tracking is enabled — the camera may have moved to track.
     if (( home_sampled == 1 && home_baseline_ready == 0 && _LAST_TRACKING_ACTIVE == 0 )); then
       local external_controlled=0
-      is_externally_controlled "$cam_id" "$cam_name" "$settle_seconds" "$last_goto_ts" "$expected_pan" "$expected_tilt" "$expected_zoom" "$acquisition_state" "$acquisition_streak"
+      is_externally_controlled "$cam_id" "$cam_name" "$settle_seconds" "$last_goto_ts" "$expected_pan" "$expected_tilt" "$expected_zoom" "$acquisition_state" "$acquisition_streak" "$goto_start"
       external_controlled=$?
       acquisition_state="$_LAST_ACQUISITION_STATE"
       acquisition_streak=$_LAST_ACQUISITION_STREAK
@@ -1471,6 +1522,7 @@ patrol_camera() {
   local last_commanded_slot=-1
   local acquisition_state="none"
   local acquisition_streak=0
+  local goto_start="" _LAST_LIVE_POSITION="" _LAST_LIVE_POSITION_TS=0 _LAST_GOTO_ENVELOPE_WARNED=0
   local goto_retry_count=0
   local goto_retry_limit=2
   local own_event_since=0 own_event_poll_failed=0 own_event_capped=0
@@ -1519,6 +1571,7 @@ patrol_camera() {
         fi
         schedule_paused=1
         cue_no_goto=0
+        _LAST_LIVE_POSITION=""
         expected_pan=-1; expected_tilt=-1; expected_zoom=-1
         acquisition_state="acquiring"
         acquisition_streak=0
@@ -1630,6 +1683,7 @@ patrol_camera() {
     _patrol_refresh_camera_name
     if (( _LAST_TRACKING_ACTIVE == 1 )); then
       cue_no_goto=0
+      _LAST_LIVE_POSITION=""
       expected_pan=-1; expected_tilt=-1; expected_zoom=-1
       acquisition_state="acquiring"
       acquisition_streak=0
@@ -1640,7 +1694,7 @@ patrol_camera() {
 
     if (( _LAST_TRACKING_ACTIVE == 0 )); then
       local external_controlled=0
-      is_externally_controlled "$cam_id" "$cam_name" "$settle_seconds" "$last_goto_ts" "$expected_pan" "$expected_tilt" "$expected_zoom" "$acquisition_state" "$acquisition_streak"
+      is_externally_controlled "$cam_id" "$cam_name" "$settle_seconds" "$last_goto_ts" "$expected_pan" "$expected_tilt" "$expected_zoom" "$acquisition_state" "$acquisition_streak" "$goto_start"
       external_controlled=$?
       acquisition_state="$_LAST_ACQUISITION_STATE"
       acquisition_streak=$_LAST_ACQUISITION_STREAK
@@ -1733,6 +1787,7 @@ patrol_camera() {
       fi
       if [[ "$hold_reason" == tracking ]]; then
         hold_had_tracking=1
+        _LAST_LIVE_POSITION=""
         nadir_decided=0
       fi
       if (( waited == 0 )); then
@@ -1886,6 +1941,7 @@ patrol_camera() {
         (( poll_interval_s < 2 )) && poll_interval_s=2
         if (( goto_skipped == 0 )); then
           last_goto_ts=$(date +%s)
+          _patrol_record_goto_start
           acquisition_state="acquiring"
           acquisition_streak=0
         fi
@@ -1972,6 +2028,7 @@ patrol_camera() {
       fi
       _patrol_refresh_camera_name
       if (( _LAST_TRACKING_ACTIVE == 1 )); then
+        _LAST_LIVE_POSITION=""
         expected_pan=-1; expected_tilt=-1; expected_zoom=-1
         acquisition_state="acquiring"
         acquisition_streak=0
@@ -1994,7 +2051,7 @@ patrol_camera() {
       # target, which is not external control.
       if (( _LAST_TRACKING_ACTIVE == 0 )); then
         local external_controlled=0
-        is_externally_controlled "$cam_id" "$cam_name" "$settle_seconds" "$last_goto_ts" "$expected_pan" "$expected_tilt" "$expected_zoom" "$acquisition_state" "$acquisition_streak"
+        is_externally_controlled "$cam_id" "$cam_name" "$settle_seconds" "$last_goto_ts" "$expected_pan" "$expected_tilt" "$expected_zoom" "$acquisition_state" "$acquisition_streak" "$goto_start"
         external_controlled=$?
         acquisition_state="$_LAST_ACQUISITION_STATE"
         acquisition_streak=$_LAST_ACQUISITION_STREAK

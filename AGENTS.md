@@ -131,6 +131,9 @@ Break these and the camera ends up in a wrong state that nothing corrects.
   *supposed* to drift off-preset. Drift thresholds are motor steps: pan 200, tilt 200, zoom 30.
   When a manual-control hold expires, expected positions reset to `-1` so stale pre-hold
   values don't immediately re-trigger.
+- While acquiring a goto, check HomeView once per off-target read. Keep the retry if the live position matches HomeView or the goto start is unknown.
+- Pass an off-target read to the drift check if its tilt or zoom is outside the range from goto start to target by more than 200 tilt or 30 zoom steps. Do not use pan for this check because pan can wrap.
+- Use a live position no more than 30 seconds old for the goto start. Do not add a position request to get it.
 - **A HomeView return is camera-initiated.** After a tracking session, Protect sends the
   camera to its HomeView after `autoTrackingTimeoutSec`. On an acquired drift,
   `is_externally_controlled` reads `/ptz/home`. If the live position is in the drift
@@ -145,7 +148,7 @@ Break these and the camera ends up in a wrong state that nothing corrects.
 - Keep the internal cue out of event matching, skip logs, startup lists and queries. Without real cues, keep event polls off.
 - Accept crossing cues only from after the decision second. Clear the cutoff on hold end, pending-cue expiry or normal-cue acceptance. Clear sample/decision state at each activity hold.
 - **`_patrol_home_dwell` mutates caller-scope variables via bash dynamic scoping**
-  (`last_goto_ts`, `expected_pan/tilt/zoom`, `acquisition_state`, `acquisition_streak`,
+  (`last_goto_ts`, `expected_pan/tilt/zoom`, `acquisition_state`, `acquisition_streak`, `goto_start`,
   `tracking_enabled`, `external_control_until`, `cam_name`, `protect_name`).
   It looks pure from the signature; it is not. Adding `local` for any of those inside it
   silently breaks the loop.

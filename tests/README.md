@@ -25,11 +25,11 @@ The missing-field test is a characterization test for a known source defect:
 `.id // empty` once collapsed the positional jq `@tsv` output when `id` was
 absent. It now asserts the corrected invalid-response fail-safe.
 
-`failed_goto.bats` and `patrol_drift.bats` exercise the acquisition gate:
-off-target samples while acquiring are treated as failed gotos, two target
-samples enable external-control detection, and unreadable samples remain
-fail-safe without consuming retries. Patrol probes pass discovery JSON in the
-same shape as `launch_patrol_for_camera`.
+`failed_goto.bats` and `patrol_drift.bats` test the acquisition gate. Two
+consecutive target reads enable ordinary drift checks. During acquisition, a
+position outside the tilt or zoom range enters the drift check instead of the
+retry path. HomeView, positions inside the range, and an unknown start keep the
+retry path. Unreadable positions do not consume retries.
 
 ## Hardware fixture
 
@@ -44,7 +44,7 @@ stubs to exercise all three drift call sites. It covers convergence, the
 confirmation streak and attempt cap, fail-safe reads, and two-read home
 baseline stabilization without sleeping or contacting hardware.
 
-`failed_goto.bats` covers previous-preset classification, the all-axis guard,
+`failed_goto.bats` checks the goto start age, the manual hold after an excursion,
 the failed-goto side channel, bounded re-issues, and fail-safe position reads.
 
 `schedule_constrain.bats` covers same-hour and cross-hour minute windows,
