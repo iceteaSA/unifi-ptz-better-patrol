@@ -131,6 +131,10 @@ Break these and the camera ends up in a wrong state that nothing corrects.
   *supposed* to drift off-preset. Drift thresholds are motor steps: pan 200, tilt 200, zoom 30.
   When a manual-control hold expires, expected positions reset to `-1` so stale pre-hold
   values don't immediately re-trigger.
+- Read the position one time for each manual hold poll, also if HomeView is unknown.
+- Restart the hold timer only for a change of more than a drift threshold between correct reads.
+- Keep the deadline and the last correct position if a read gives an error or incorrect data.
+- End the hold after two reads, one after the other, in the drift limits for HomeView.
 - While acquiring a goto, check HomeView once per off-target read. Keep the retry if the live position matches HomeView or the goto start is unknown.
 - Use linear ranges from goto start to target, with margins of 200 pan steps, 200 tilt steps, and 30 zoom steps. Do the drift check if an off-target read is not in these ranges. Skip the pan range when start and target are more than 18000 pan steps apart, because the direct path then crosses the pan seam.
 - Use a live position no more than 30 seconds old for the goto start. Do not add a position request to get it.

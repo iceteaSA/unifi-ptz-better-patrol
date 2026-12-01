@@ -147,7 +147,7 @@ Edit `/data/ptz-patrol/config.json`:
 | `defaults.motion_hold_seconds` | `15` | Hold time after motion/smart detection |
 | `defaults.max_tracking_wait` | `300` | Motion-only hold seconds before patrol advances. Smart detection or tracking sets this counter to zero. Unreadable polls pause it. |
 | `defaults.max_smart_wait` | `1800` | Total activity-hold seconds before patrol advances while smart detection or tracking is active. Use an integer ≥ 0. `0` disables this cap. Invalid values give a warning and use `1800`. |
-| `defaults.manual_control_hold_seconds` | `120` | Backoff time after manual PTZ control detected |
+| `defaults.manual_control_hold_seconds` | `120` | Seconds to hold after patrol finds manual control or more movement. |
 | `defaults.ptz_settle_seconds` | `10` | Grace period after a goto before checking for drift (auto-clamped to `dwell_seconds/2` at startup) |
 | `defaults.home_on_shutdown` | `false` | Send cameras to home position on service stop |
 | `defaults.home_between_cycles` | `false` | Go to home position after completing a full preset cycle before starting again |
@@ -180,7 +180,7 @@ Patrol logs `Goto target not acquired — own smart event (<types>) open; holdin
 
 If patrol cannot read HomeView, it cannot identify a HomeView return. After target acquisition, pushing Home in the Protect app has the same effect as a camera-initiated HomeView return.
 
-If a manual-control hold starts while the camera is still away from HomeView, patrol keeps the HomeView coordinates from that drift check. During the hold, it reads the position every 5 seconds if those coordinates are known. Two consecutive reads within the same per-axis limits end the hold early. Patrol logs `Camera returned to its HomeView — ending manual hold` and clears the old target before normal checks resume. A failed or invalid position read resets the count and keeps the hold. An unknown HomeView keeps the full hold, with no position reads during it. This rule handles short auto-tracking starts that Protect returns to HomeView after its tracking timeout, even without a confirmed smart detection. A manual joystick move does not cause that return. If you push Home in the Protect app during a hold, the hold also ends after about 10 seconds. Move the camera again to start a new hold.
+Patrol ends a manual hold if two position reads, one after the other, are in the drift limits for HomeView. This also applies if you select Home in the Protect app. Patrol logs `Camera returned to its HomeView — ending manual hold` and clears the target from before the hold. A read error or incorrect data sets the count to `0`. If HomeView is unknown, this check does not apply.
 
 Set `path_mode` to `"pingpong"` in `defaults` or a camera override to use the two directions. For example, `[0, 1, 2, 3]` becomes `[0, 1, 2, 3, 2, 1]`. The path does not duplicate its endpoints. Two slots keep their initial order. Other values log a warning and use `"loop"`.
 
@@ -549,8 +549,8 @@ The tag uses the camera name from Protect. Cameras with the same name add the la
      └─────┬──────┘
            │ no
      ┌─────▼──────┐
-     │  External  │──yes──> Hold for manual_control_hold_seconds
-     │  control?  │         (PTZ position drift detection)
+      │  External  │──yes──> Hold (restart the timer on further movement)
+      │  control?  │         (PTZ position drift detection)
      └─────┬──────┘
            │ no
      ┌─────▼──────┐
@@ -591,6 +591,10 @@ The Protect API doesn't expose a "camera is being controlled" flag. Detection us
 5. For the home position (which has no preset data), the live position is sampled after the settle window as the baseline.
 
 This catches manual control on **all three axes** — pan, tilt, and zoom — including control from the Protect app, which doesn't trigger `isMotionDetected` for pan/tilt moves. No additional hardware or Home Assistant integration required.
+
+During the hold, patrol reads the position at 5-second intervals. This includes holds with an unknown HomeView. If the change from the last correct read is more than a drift threshold, patrol restarts the `manual_control_hold_seconds` timer (120 seconds by default). A read error or incorrect data does not restart the timer or replace the last correct position. If the HomeView check ends the hold, patrol does not restart the timer.
+
+Patrol logs `Manual control continues — extending hold` on the first extension. When the timer expires, the log reports the total time since the hold started.
 
 ### Detection Hierarchy
 
@@ -646,7 +650,7 @@ Key operational signals:
 # PTZ manual control detection (any axis — pan, tilt, or zoom)
 [2026-03-10 12:02:00] [WARN] [Front Door] PTZ drift: pan=22200/18500 tilt=9400/9400 zoom=873/873
 [2026-03-10 12:02:00] [WARN] [Front Door] External control detected — holding patrol for 120s
-[2026-03-10 12:04:00] [INFO] [Front Door] Manual control hold expired — resuming patrol
+[2026-03-10 12:04:00] [INFO] [Front Door] Manual control hold expired after 120s — resuming patrol
 
 # Motion during dwell
 [2026-03-10 12:05:02] [INFO] [Gate PTZ] Activity during dwell — holding

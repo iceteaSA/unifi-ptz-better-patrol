@@ -28,7 +28,7 @@ load hold_homeview_helper
   assert_contains "$output" '__next_goto=0 now=1035 hold_reads=4 home_reads=2'
 }
 
-@test "unknown HomeView keeps the full manual hold with no hold position requests" {
+@test "a still camera with unknown HomeView keeps the original manual hold deadline" {
   local mode
   for mode in failed malformed; do
     HOLD_HOME_CODE=503
@@ -36,13 +36,90 @@ load hold_homeview_helper
       HOLD_HOME_CODE=200
       HOLD_HOME_BODY='{"ptz":{"pan":8500,"tilt":10200}}'
     fi
-    run hold_patrol_probe normal
+    run hold_patrol_probe normal "$HOLD_OFF"
     [ "$status" -eq 0 ]
     assert_contains "$output" '__hold_start origin=normal now=1020 target=-1/-1/-1 deadline=1140'
-    assert_contains "$output" '__next_goto=0 now=1140 hold_reads=0 home_reads=2'
-    assert_contains "$output" 'Manual control hold expired — resuming patrol'
+    assert_contains "$output" '__next_goto=0 now=1140 hold_reads=24 home_reads=2'
+    assert_contains "$output" 'Manual control hold expired after 120s — resuming patrol'
     assert_not_contains "$output" 'ending manual hold'
-    assert_not_contains "$output" '__hold_position='
+    assert_not_contains "$output" 'extending hold'
+  done
+}
+
+@test "continuous movement extends a manual hold until 120 seconds after the last move" {
+  local HOLD_HOME_CODE=503 i
+  local -a positions=()
+  for (( i=0; i<28; i++ )); do
+    if (( i % 2 )); then positions+=("$HOLD_OFF"); else positions+=("$HOLD_HERE"); fi
+  done
+  run hold_patrol_probe normal "${positions[@]}"
+  [ "$status" -eq 0 ]
+  assert_contains "$output" 'info: Manual control continues — extending hold'
+  assert_not_contains "$output" 'ending manual hold'
+  [[ "$output" != *'extending hold'*'extending hold'* ]]
+  assert_contains "$output" '__hold_position=28 now=1155'
+  assert_contains "$output" 'Manual control hold expired after 255s — resuming patrol'
+  assert_contains "$output" '__next_goto=0 now=1275 hold_reads=51 home_reads=2'
+}
+
+@test "unreadable hold polls neither extend nor release the hold" {
+  run hold_patrol_probe normal "$HOLD_OFF" __FAIL__ $'bad\t10200\t250' $'-1\t-1\t-1' "$HOLD_HERE"$'\t0' "$HOLD_HERE"$'\n0' ''
+  assert_not_contains "$output" 'extending hold'
+  assert_not_contains "$output" 'ending manual hold'
+  [ "$status" -eq 0 ]
+  assert_contains "$output" 'Manual control hold expired after 120s — resuming patrol'
+  assert_contains "$output" '__next_goto=0 now=1140 hold_reads=24 home_reads=2'
+}
+
+@test "movement compares with the last valid poll after an unreadable poll" {
+  run hold_patrol_probe normal "$HOLD_OFF" __FAIL__ $'9100\t10200\t250'
+  [ "$status" -eq 0 ]
+  assert_contains "$output" 'info: Manual control continues — extending hold'
+  assert_contains "$output" 'Manual control hold expired after 130s — resuming patrol'
+  assert_contains "$output" '__next_goto=0 now=1150 hold_reads=26 home_reads=2'
+}
+
+@test "movement at or below every drift threshold does not extend a manual hold" {
+  run hold_patrol_probe normal "$HOLD_OFF" $'8950\t10350\t275' $'9150\t10550\t305'
+  assert_not_contains "$output" 'extending hold'
+  [ "$status" -eq 0 ]
+  assert_contains "$output" 'Manual control hold expired after 120s — resuming patrol'
+  assert_contains "$output" '__next_goto=0 now=1140 hold_reads=24 home_reads=2'
+}
+
+@test "movement beyond the tilt or zoom threshold alone extends a manual hold" {
+  local position
+  for position in $'8800\t9999\t250' $'8800\t10200\t281'; do
+    run hold_patrol_probe normal "$HOLD_OFF" "$position"
+    [ "$status" -eq 0 ]
+    assert_contains "$output" 'info: Manual control continues — extending hold'
+    assert_contains "$output" 'Manual control hold expired after 125s — resuming patrol'
+    assert_contains "$output" '__next_goto=0 now=1145 hold_reads=25 home_reads=2'
+  done
+}
+
+@test "HomeView releases a manual hold even after movement extends it" {
+  run hold_patrol_probe normal "$HOLD_OFF" "$HOLD_HERE" "$HOLD_HERE"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *'extending hold'*'Camera returned to its HomeView — ending manual hold'* ]]
+  assert_not_contains "$output" 'Manual control hold expired'
+  assert_contains "$output" '__next_goto=0 now=1030 hold_reads=3 home_reads=2'
+
+  run hold_patrol_probe normal $'8300\t10200\t250' $'8700\t10200\t250'
+  [ "$status" -eq 0 ]
+  assert_contains "$output" 'Camera returned to its HomeView — ending manual hold'
+  assert_not_contains "$output" 'extending hold'
+  assert_contains "$output" '__next_goto=0 now=1025 hold_reads=2 home_reads=2'
+}
+
+@test "each manual hold start clears the previous position before the first poll" {
+  local HOLD_SEED_PREVIOUS=1 origin
+  for origin in normal top home; do
+    run hold_patrol_probe "$origin" "$HOLD_HERE" "$HOLD_HERE"
+    [ "$status" -eq 0 ]
+    assert_contains "$output" "__hold_start origin=$origin"
+    assert_contains "$output" 'Camera returned to its HomeView — ending manual hold'
+    assert_not_contains "$output" 'extending hold'
   done
 }
 
@@ -82,7 +159,7 @@ load hold_homeview_helper
     run hold_patrol_probe normal "$position"
     [ "$status" -eq 0 ]
     assert_contains "$output" '__next_goto=0 now=1140 hold_reads=24 home_reads=2'
-    assert_contains "$output" 'Manual control hold expired — resuming patrol'
+    assert_contains "$output" 'Manual control hold expired after 120s — resuming patrol'
     assert_not_contains "$output" 'ending manual hold'
   done
 }

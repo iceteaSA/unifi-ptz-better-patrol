@@ -23,6 +23,11 @@ is_externally_controlled() {
   printf '__classify now=%s expected=%s/%s/%s acquisition=%s/%s drift=%s/%s/%s\n' \
     "$FIELD_NOW" "$5" "$6" "$7" "${8:-none}" "${9:-0}" \
     "${top_drift_attempts:-0}" "${top_drift_streak:-0}" "${top_previous_drift:-0}"
+  if (( ${HOLD_SEED_PREVIOUS:-0} )); then
+    # Seed the caller's state to test the start reset independently of the exit reset.
+    # shellcheck disable=SC2034
+    hold_previous_position=(8800 10200 250)
+  fi
   _hold_real_external "$@"
 }
 
