@@ -27,9 +27,9 @@ absent. It now asserts the corrected invalid-response fail-safe.
 
 `failed_goto.bats` and `patrol_drift.bats` test the acquisition gate. Two
 consecutive target reads enable ordinary drift checks. During acquisition, a
-position outside the tilt or zoom range enters the drift check instead of the
-retry path. HomeView, positions inside the range, and an unknown start keep the
-retry path. Unreadable positions do not consume retries.
+position that is not in the pan, tilt, or zoom range goes to the drift check.
+HomeView, positions in the range, and an unknown start keep the retry path.
+Unreadable positions do not consume retries.
 
 ## Hardware fixture
 

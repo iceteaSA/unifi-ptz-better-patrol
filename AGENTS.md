@@ -132,7 +132,7 @@ Break these and the camera ends up in a wrong state that nothing corrects.
   When a manual-control hold expires, expected positions reset to `-1` so stale pre-hold
   values don't immediately re-trigger.
 - While acquiring a goto, check HomeView once per off-target read. Keep the retry if the live position matches HomeView or the goto start is unknown.
-- Pass an off-target read to the drift check if its tilt or zoom is outside the range from goto start to target by more than 200 tilt or 30 zoom steps. Do not use pan for this check because pan can wrap.
+- Use linear ranges from goto start to target, with margins of 200 pan steps, 200 tilt steps, and 30 zoom steps. Do the drift check if an off-target read is not in these ranges.
 - Use a live position no more than 30 seconds old for the goto start. Do not add a position request to get it.
 - **A HomeView return is camera-initiated.** After a tracking session, Protect sends the
   camera to its HomeView after `autoTrackingTimeoutSec`. On an acquired drift,

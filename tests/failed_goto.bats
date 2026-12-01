@@ -25,6 +25,32 @@ api_get_ptz_home() { printf '18362\t10914\t0\n'; }
   assert_contains "$output" '__hold_gotos=1 failed=0 home=18362/10914/0'
 }
 
+@test "pan-only excursion outside the goto envelope does not re-issue" {
+  PTZ_READS=(
+    $'18362\t10914\t0' $'18362\t10914\t0'
+    $'671\t10733\t0' $'671\t10733\t0'
+  )
+  run patrol_probe 30 envelope-pan
+
+  [ "$status" -eq 0 ]
+  assert_contains "$output" 'Outside goto envelope — live pan=671 tilt=10733 zoom=0, start pan=18362 tilt=10914 zoom=0, target pan=13973 tilt=10733 zoom=0; patrol will not re-issue'
+  assert_contains "$output" '__hold_gotos=1 failed=0 home=18362/10914/0'
+  assert_not_contains "$output" '__retry_request='
+}
+
+@test "partial pan move inside the goto envelope still re-issues" {
+  PTZ_READS=(
+    $'18362\t10914\t0' $'18362\t10914\t0'
+    $'16000\t10800\t0'
+  )
+  run patrol_probe 30 envelope-pan
+
+  [ "$status" -eq 0 ]
+  assert_contains "$output" 'Goto target not acquired — live pan=16000 tilt=10800 zoom=0, target pan=13973 tilt=10733 zoom=0'
+  assert_contains "$output" '__retry_request=/cameras/cam-1/ptz/goto/1 failed=1'
+  assert_not_contains "$output" 'Outside goto envelope'
+}
+
 @test "acquiring HomeView match takes precedence over the goto envelope" {
   run external_probe $'18562\t10714\t30' 24619 9999 0 acquiring 1 21000/10000/80
 

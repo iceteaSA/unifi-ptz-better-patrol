@@ -58,6 +58,10 @@ api_post_with_retry() {
   elif [[ "$PATROL_MODE" == envelope-* ]]; then
     PATROL_GOTO_COUNT=$(( PATROL_GOTO_COUNT + 1 ))
     if (( PATROL_GOTO_COUNT >= 2 )); then
+      if [[ "$PATROL_MODE" == "envelope-pan" ]]; then
+        printf '__retry_request=%s failed=%s\n' "$1" "$_LAST_GOTO_FAILED" >&2
+        exit 0
+      fi
       printf '__unexpected_goto=%s\n' "${1##*/}" >&2
       exit 98
     fi
@@ -149,6 +153,8 @@ get_camera_config() {
 api_get_preset_positions() {
   if [[ "$PATROL_MODE" == "failed-goto" ]]; then
     printf '[{"slot":1,"name":"Preset 1","pan":7100,"tilt":10400,"zoom":97},{"slot":2,"name":"Preset 2","pan":11600,"tilt":10400,"zoom":97}]\n'
+  elif [[ "$PATROL_MODE" == "envelope-pan" ]]; then
+    printf '[{"slot":1,"name":"Preset 1","pan":13973,"tilt":10733,"zoom":0},{"slot":2,"name":"Preset 2","pan":11600,"tilt":10400,"zoom":100}]\n'
   elif [[ "$PATROL_MODE" == envelope-* ]]; then
     printf '[{"slot":3,"name":"Preset 3","pan":24619,"tilt":9999,"zoom":0},{"slot":4,"name":"Preset 4","pan":11600,"tilt":10400,"zoom":100}]\n'
   else
@@ -228,7 +234,7 @@ patrol_probe() {
   ptz_queue_prepare
 
   local discovery_json='{"id":"cam-1","name":"Overwatch","presets":[{"slot":1},{"slot":2}]}'
-  if [[ "$PATROL_MODE" == envelope-* ]]; then
+  if [[ "$PATROL_MODE" == envelope-* && "$PATROL_MODE" != "envelope-pan" ]]; then
     discovery_json='{"id":"cam-1","name":"Overwatch","presets":[{"slot":3},{"slot":4}]}'
   fi
   patrol_camera cam-1 Overwatch "$discovery_json"

@@ -143,8 +143,11 @@ is_externally_controlled() {
     local outside_envelope=0 start_pan start_tilt start_zoom
     if (( at_homeview == 0 )) && [[ -n "$goto_start" ]]; then
       IFS=/ read -r start_pan start_tilt start_zoom <<< "$goto_start"
-      # Pan can wrap. Only tilt and zoom have a bounded path between the endpoints.
-      if (( (expected_tilt >= 0 &&
+      # Gotos take the direct path. The pan drift check is also linear.
+      if (( (expected_pan >= 0 &&
+              ((live_pan + pan_thresh < start_pan && live_pan + pan_thresh < expected_pan) ||
+               (live_pan - pan_thresh > start_pan && live_pan - pan_thresh > expected_pan))) ||
+            (expected_tilt >= 0 &&
               ((live_tilt + tilt_thresh < start_tilt && live_tilt + tilt_thresh < expected_tilt) ||
                (live_tilt - tilt_thresh > start_tilt && live_tilt - tilt_thresh > expected_tilt))) ||
             (expected_zoom >= 0 &&
