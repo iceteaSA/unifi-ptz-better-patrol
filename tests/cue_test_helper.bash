@@ -173,7 +173,11 @@ api_get_with_retry() {
 
 api_get_preset_positions() {
   if [[ "$CUE_MODE" == integration-acquisition || "$CUE_MODE" == integration-pending-lag || "$CUE_MODE" == integration-resume-unacquired || "$CUE_MODE" == integration-cue-manual ]]; then
-    printf '[{"slot":0,"pan":7100,"tilt":10400,"zoom":97},{"slot":4,"pan":7100,"tilt":10400,"zoom":97},{"slot":2,"pan":11600,"tilt":10400,"zoom":97}]'
+    local slot4_pan=7100
+    if [[ "$CUE_MODE" == integration-acquisition ]]; then
+      slot4_pan=10000
+    fi
+    printf '[{"slot":0,"pan":7100,"tilt":10400,"zoom":97},{"slot":4,"pan":%s,"tilt":10400,"zoom":97},{"slot":2,"pan":11600,"tilt":10400,"zoom":97}]' "$slot4_pan"
   else
     printf '[]'
   fi

@@ -586,7 +586,7 @@ The Protect API doesn't expose a "camera is being controlled" flag. Detection us
 
 1. After each `goto`, the patrol waits for the settle window (`ptz_settle_seconds`) to let the motor reach its target. Motor-induced motion during this window is filtered out to prevent false triggers.
 2. During the dwell period, the patrol polls at adaptive intervals (`min(5, dwell/3)` seconds, 2s floor) and compares the live pan/tilt/zoom position against the expected preset values.
-3. During acquisition, an off-target reading can trigger a retry. If tilt or zoom is outside the goto range and the position does not match HomeView, patrol checks for external control instead.
+3. During acquisition, an off-target position can cause a retry. If patrol has the start position and does not see HomeView, it checks the linear range from start to target. The range has margins of 200 pan steps, 200 tilt steps, and 30 zoom steps. Pan is not checked when start and target are more than 18000 steps apart, because the shortest path then crosses the pan seam. If the position is not in this range, patrol checks for external control and does not retry.
 4. After two consecutive reads at the target, drift above a threshold starts an external-control check (pan: 200 steps, tilt: 200 steps, zoom: 30 steps). A position at HomeView ends position checks for that dwell. Otherwise, drift must continue for two polls before patrol starts a hold for `manual_control_hold_seconds`.
 5. For the home position (which has no preset data), the live position is sampled after the settle window as the baseline.
 
