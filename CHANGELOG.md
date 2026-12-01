@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.9.2](https://github.com/iceteaSA/unifi-ptz-better-patrol/compare/v1.9.1...v1.9.2) (2026-12-01)
+
+
+### Bug Fixes
+
+* include pan in the goto envelope ([#44](https://github.com/iceteaSA/unifi-ptz-better-patrol/issues/44)) ([ce7c3ad](https://github.com/iceteaSA/unifi-ptz-better-patrol/commit/ce7c3ad3cfa8d26b2a26df694bf8bdbbf8e39017))
+
 ## [1.9.1](https://github.com/iceteaSA/unifi-ptz-better-patrol/compare/v1.9.0...v1.9.1) (2026-11-30)
 
 
