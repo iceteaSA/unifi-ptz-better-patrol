@@ -38,6 +38,21 @@ api_get_ptz_home() { printf '18362\t10914\t0\n'; }
   assert_not_contains "$output" '__retry_request='
 }
 
+@test "a goto across the pan seam is not judged by the linear pan range" {
+  # Start 35000, target 1000: the direct path crosses 0/36000. A read on that
+  # path (35500) is outside the linear range but is normal travel.
+  PTZ_READS=(
+    $'35000\t10733\t0' $'35000\t10733\t0'
+    $'35500\t10733\t0'
+  )
+  run patrol_probe 30 envelope-seam
+
+  [ "$status" -eq 0 ]
+  assert_contains "$output" 'Goto target not acquired — live pan=35500 tilt=10733 zoom=0, target pan=1000 tilt=10733 zoom=0'
+  assert_contains "$output" '__retry_request=/cameras/cam-1/ptz/goto/1 failed=1'
+  assert_not_contains "$output" 'Outside goto envelope'
+}
+
 @test "partial pan move inside the goto envelope still re-issues" {
   PTZ_READS=(
     $'18362\t10914\t0' $'18362\t10914\t0'
