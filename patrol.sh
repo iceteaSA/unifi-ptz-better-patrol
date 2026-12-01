@@ -1065,6 +1065,24 @@ _patrol_refresh_camera_name() {
   fi
 }
 
+# Use caller scope so all three detection paths initialize the same hold state.
+_patrol_start_manual_hold() {
+  hold_started_at=$(date +%s)
+  external_control_until=$(( hold_started_at + manual_hold ))
+  _LAST_LIVE_POSITION=""
+  hold_home_pan=${_LAST_HOME_PAN:--1}; hold_home_tilt=${_LAST_HOME_TILT:--1}; hold_home_zoom=${_LAST_HOME_ZOOM:--1}
+  hold_home_streak=0
+  hold_previous_position=()
+  hold_extended=0
+  acquisition_state="acquiring"
+  acquisition_streak=0
+}
+
+_patrol_hold_position_matches() {
+  local pan_diff=$(( $1 - $4 )) tilt_diff=$(( $2 - $5 )) zoom_diff=$(( $3 - $6 ))
+  (( pan_diff >= -200 && pan_diff <= 200 && tilt_diff >= -200 && tilt_diff <= 200 && zoom_diff >= -30 && zoom_diff <= 30 ))
+}
+
 # ---------------------------------------------------------------------------
 # Home-between-cycles dwell
 # ---------------------------------------------------------------------------
@@ -1081,7 +1099,7 @@ _patrol_refresh_camera_name() {
 #   last_goto_ts expected_pan expected_tilt expected_zoom
 #   acquisition_state acquisition_streak goto_start
 #   tracking_enabled external_control_until cam_name protect_name cue_pending
-#   hold_home_pan hold_home_tilt hold_home_zoom hold_home_streak
+#   Manual hold state via _patrol_start_manual_hold.
 #
 # Returns 0 if dwell completed normally, 1 if interrupted (caller should
 # continue back to the top of the main patrol loop).
@@ -1231,12 +1249,7 @@ _patrol_home_dwell() {
         # Retain at least 75% of the previous drift. A ratio handles pan/tilt
         # and zoom's different motor-step scales while rejecting convergence.
         if (( home_drift_streak > 0 && _LAST_DRIFT_MAGNITUDE * 4 >= home_previous_drift * 3 )); then
-          external_control_until=$(( $(date +%s) + manual_hold ))
-          _LAST_LIVE_POSITION=""
-          hold_home_pan=${_LAST_HOME_PAN:--1}; hold_home_tilt=${_LAST_HOME_TILT:--1}; hold_home_zoom=${_LAST_HOME_ZOOM:--1}
-          hold_home_streak=0
-          acquisition_state="acquiring"
-          acquisition_streak=0
+          _patrol_start_manual_hold
           log "$cam_name" "info" "External control detected during home dwell — holding patrol for ${manual_hold}s"
           _patrol_status_tick holding_manual "$now"
           home_drift_attempts=0
@@ -1545,8 +1558,9 @@ patrol_camera() {
   local goto_retry_count=0
   local goto_retry_limit=2
   local own_event_since=0 own_event_poll_failed=0 own_event_capped=0
-  local external_control_until=0
+  local external_control_until=0 hold_started_at=0 hold_extended=0
   local hold_home_pan=-1 hold_home_tilt=-1 hold_home_zoom=-1 hold_home_streak=0
+  local -a hold_previous_position=()
   local schedule_paused=0
   local tracking_enabled=0
   local unknown_hold_seconds=0
@@ -1627,23 +1641,28 @@ patrol_camera() {
     # --- Check for external control (manual PTZ use) ---
     local hold_returned=0
     if (( now < external_control_until )); then
-      if (( hold_home_pan >= 0 && hold_home_tilt >= 0 && hold_home_zoom >= 0 )); then
-        local hold_position="" hold_live_pan hold_live_tilt hold_live_zoom
-        hold_position=$(api_get_ptz_position "$cam_id") || hold_position=""
-        IFS=$'\t' read -r hold_live_pan hold_live_tilt hold_live_zoom <<< "$hold_position"
-        if [[ "$hold_live_pan" =~ ^[0-9]+$ && "$hold_live_tilt" =~ ^[0-9]+$ && "$hold_live_zoom" =~ ^[0-9]+$ ]]; then
-          local hold_pan_diff=$(( hold_live_pan - hold_home_pan ))
-          local hold_tilt_diff=$(( hold_live_tilt - hold_home_tilt ))
-          local hold_zoom_diff=$(( hold_live_zoom - hold_home_zoom ))
-          hold_pan_diff=${hold_pan_diff#-}; hold_tilt_diff=${hold_tilt_diff#-}; hold_zoom_diff=${hold_zoom_diff#-}
-          if (( hold_pan_diff <= 200 && hold_tilt_diff <= 200 && hold_zoom_diff <= 30 )); then
-            hold_home_streak=$(( hold_home_streak + 1 ))
-          else
-            hold_home_streak=0
-          fi
+      local hold_position
+      if hold_position=$(api_get_ptz_position "$cam_id") && [[ "$hold_position" =~ ^([0-9]+)$'\t'([0-9]+)$'\t'([0-9]+)$ ]]; then
+        local hold_live_pan=$(( 10#${BASH_REMATCH[1]} ))
+        local hold_live_tilt=$(( 10#${BASH_REMATCH[2]} ))
+        local hold_live_zoom=$(( 10#${BASH_REMATCH[3]} ))
+        if (( hold_home_pan >= 0 && hold_home_tilt >= 0 && hold_home_zoom >= 0 )) &&
+            _patrol_hold_position_matches "$hold_live_pan" "$hold_live_tilt" "$hold_live_zoom" "$hold_home_pan" "$hold_home_tilt" "$hold_home_zoom"; then
+          hold_home_streak=$(( hold_home_streak + 1 ))
         else
           hold_home_streak=0
         fi
+        if (( hold_home_streak < 2 )) && [[ -n "${hold_previous_position[0]:-}" ]] &&
+            ! _patrol_hold_position_matches "$hold_live_pan" "$hold_live_tilt" "$hold_live_zoom" "${hold_previous_position[@]}"; then
+          external_control_until=$(( now + manual_hold ))
+          if (( hold_extended == 0 )); then
+            log "$cam_name" "info" "Manual control continues — extending hold"
+            hold_extended=1
+          fi
+        fi
+        hold_previous_position=("$hold_live_pan" "$hold_live_tilt" "$hold_live_zoom")
+      else
+        hold_home_streak=0
       fi
       if (( hold_home_streak >= 2 )); then
         hold_returned=1
@@ -1668,9 +1687,12 @@ patrol_camera() {
       top_previous_drift=0
       hold_home_pan=-1; hold_home_tilt=-1; hold_home_zoom=-1
       hold_home_streak=0
+      hold_previous_position=()
+      hold_extended=0
       if (( hold_returned == 0 )); then
-        log "$cam_name" "info" "Manual control hold expired — resuming patrol"
+        log "$cam_name" "info" "Manual control hold expired after $(( now - hold_started_at ))s — resuming patrol"
       fi
+      hold_started_at=0
     fi
 
     # Single API fetch for top-of-loop tracking check.
@@ -1724,12 +1746,7 @@ patrol_camera() {
       fi
       if (( external_controlled == 0 )); then
         if (( top_drift_streak > 0 && _LAST_DRIFT_MAGNITUDE * 4 >= top_previous_drift * 3 )); then
-          external_control_until=$(( $(date +%s) + manual_hold ))
-          _LAST_LIVE_POSITION=""
-          hold_home_pan=${_LAST_HOME_PAN:--1}; hold_home_tilt=${_LAST_HOME_TILT:--1}; hold_home_zoom=${_LAST_HOME_ZOOM:--1}
-          hold_home_streak=0
-          acquisition_state="acquiring"
-          acquisition_streak=0
+          _patrol_start_manual_hold
           log "$cam_name" "info" "External control detected — holding patrol for ${manual_hold}s"
           _patrol_status_tick holding_manual "$now"
           top_drift_attempts=0
@@ -2082,12 +2099,7 @@ patrol_camera() {
         fi
         if (( external_controlled == 0 )); then
           if (( dwell_drift_streak > 0 && _LAST_DRIFT_MAGNITUDE * 4 >= dwell_previous_drift * 3 )); then
-            external_control_until=$(( $(date +%s) + manual_hold ))
-            _LAST_LIVE_POSITION=""
-            hold_home_pan=${_LAST_HOME_PAN:--1}; hold_home_tilt=${_LAST_HOME_TILT:--1}; hold_home_zoom=${_LAST_HOME_ZOOM:--1}
-            hold_home_streak=0
-            acquisition_state="acquiring"
-            acquisition_streak=0
+            _patrol_start_manual_hold
             log "$cam_name" "info" "External control detected — holding patrol for ${manual_hold}s"
             _patrol_status_tick holding_manual
             dwell_drift_attempts=0
