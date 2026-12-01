@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.9.3](https://github.com/iceteaSA/unifi-ptz-better-patrol/compare/v1.9.2...v1.9.3) (2026-12-01)
+
+
+### Bug Fixes
+
+* extend the manual hold while the camera keeps moving ([#46](https://github.com/iceteaSA/unifi-ptz-better-patrol/issues/46)) ([2a15eea](https://github.com/iceteaSA/unifi-ptz-better-patrol/commit/2a15eeae11ca97617f32f332faa4ef752f0f4427))
+
 ## [1.9.2](https://github.com/iceteaSA/unifi-ptz-better-patrol/compare/v1.9.1...v1.9.2) (2026-12-01)
 
 
