@@ -268,7 +268,7 @@ _patrol_hold_own_smart_event() {
   local poll_iv=${1:-5} now held=0
   while true; do
     printf -v now '%(%s)T' -1
-    if ! api_poll_smart_event "$cam_id" "$now" 120 10; then
+    if ! api_poll_smart_event "$cam_id" "$now" "$(( now - 120 ))" 10; then
       if (( own_event_poll_failed == 0 )); then
         log "$cam_name" "warn" "Own smart event check failed (HTTP $_LAST_HTTP_CODE, curl rc $_LAST_CURL_RC) — keeping goto retry behaviour"
       fi
@@ -1542,7 +1542,7 @@ patrol_camera() {
   local goto_retry_count=0
   local goto_retry_limit=2
   local own_event_since=0 own_event_poll_failed=0 own_event_capped=0
-  local smart_flag_stale_since=0 smart_latch_poll_failed=0 smart_hold_poll_failed=0
+  local smart_flag_stale_since=0 smart_latch_check_at=0 smart_latch_poll_failed=0 smart_hold_poll_failed=0
   local external_control_until=0 hold_started_at=0 hold_extended=0
   local hold_home_pan=-1 hold_home_tilt=-1 hold_home_zoom=-1 hold_home_streak=0
   local -a hold_previous_position=()
@@ -1788,7 +1788,7 @@ patrol_camera() {
     local slot="${presets[$idx]}"
     local waited=0
     local hold_reason motion_only_seconds=0 hold_had_tracking=0
-    local smart_misses=0 smart_check_at=0 smart_now unknown_info=""
+    local smart_misses=0 smart_check_at=0 smart_now smart_start activity_hold_started_at=0 unknown_info=""
     local nadir_home_known=0 nadir_decided=0 nadir_sample_at=0 nadir_pan=0 nadir_tilt=0 nadir_zoom=0
     local nadir_home_pan="" nadir_home_tilt="" nadir_home_zoom=""
     local -a nadir_ring=()
@@ -1796,6 +1796,7 @@ patrol_camera() {
     # First iteration uses the already-fetched top_state; subsequent iterations
     # fetch fresh state since the camera may have moved during the sleep.
     if (( activity_active )); then
+      printf -v activity_hold_started_at '%(%s)T' -1
       _LAST_LIVE_POSITION=""
       _patrol_status_activity 1 "$_LAST_ACTIVITY_KNOWN" "$now"
     fi
@@ -1830,7 +1831,9 @@ patrol_camera() {
         printf -v smart_now '%(%s)T' -1
         if (( smart_now - smart_check_at >= 60 )); then
           smart_check_at=$smart_now
-          if api_poll_smart_event "$cam_id" "$smart_now" 3600 30; then
+          smart_start=$(( smart_now - 3600 ))
+          (( smart_start <= activity_hold_started_at - 120 )) || smart_start=$(( activity_hold_started_at - 120 ))
+          if api_poll_smart_event "$cam_id" "$smart_now" "$smart_start" 30; then
             smart_hold_poll_failed=0
             if [[ -n "$_LAST_SMART_EVENT_TYPES" ]]; then
               smart_misses=0
@@ -1838,6 +1841,7 @@ patrol_camera() {
               smart_misses=$(( smart_misses + 1 ))
               if (( smart_misses >= 2 )); then
                 printf -v smart_flag_stale_since '%(%s)T' -1
+                smart_latch_check_at=0
                 smart_misses=0
                 log "$cam_name" "warn" "Protect reports smart detection with no open smart event for ${waited}s — treating the flag as stale until it clears or a new smart event starts"
               fi

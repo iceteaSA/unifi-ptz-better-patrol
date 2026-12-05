@@ -6,6 +6,13 @@ STALE_EVENTS=()
 STALE_REQUESTS=""
 STALE_FIELD_START=1796382997
 STALE_FIELD=0
+STALE_LONG=0
+STALE_JQ_COUNTS=""
+
+jq() {
+  if [[ -n "$STALE_JQ_COUNTS" && "$1" == -rs ]]; then printf 'event jq\n' >> "$STALE_JQ_COUNTS"; fi
+  command jq "$@"
+}
 
 printf() {
   if [[ "$#" == 4 && "$1" == -v && "$3" == '%(%s)T' && "$4" == -1 ]]; then
@@ -24,6 +31,16 @@ api_get() {
   printf '__events now=%s url=%s\n' "$FIELD_NOW" "$1" >> "$STALE_REQUESTS"
   printf '__events now=%s url=%s\n' "$FIELD_NOW" "$1"
   _LAST_HTTP_CODE=200 _LAST_CURL_RC=0 _LAST_BODY='[]'
+  if (( STALE_LONG )); then
+    local event_start=1000000 request_start
+    if (( FIELD_NOW >= 2800 )); then event_start=2800000; fi
+    [[ "$1" =~ start=(-?[0-9]+)\& ]] || return 98
+    request_start=${BASH_REMATCH[1]}
+    if (( request_start <= event_start )); then
+      _LAST_BODY="[{\"camera\":\"cam-1\",\"start\":$event_start,\"end\":null}]"
+    fi
+    return 0
+  fi
   if (( STALE_FIELD )); then
     [[ "$1" == *'&types=smartDetectZone&cameras=cam-1' ]] || return 98
     local elapsed=$(( FIELD_NOW - STALE_FIELD_START )) first_end=null second_end=null
@@ -61,7 +78,11 @@ sleep() {
     (( FIELD_NOW <= STALE_FIELD_START + 2000 )) || exit 99
     return
   fi
-  (( FIELD_NOW <= 1700 )) || exit 99
+  if (( STALE_LONG )); then
+    (( FIELD_NOW <= 10100 )) || exit 99
+  else
+    (( FIELD_NOW <= 1700 )) || exit 99
+  fi
 }
 
 api_get_ptz_position() { printf '8500\t10200\t250\n'; }
@@ -94,6 +115,8 @@ api_post_with_retry() {
 
 stale_hold_probe() {
   local cap=$1 until=$2 reason=$3 STALE_NEXT=$4 at
+  local STALE_LONG=0
+  if [[ "$reason" == long ]]; then STALE_LONG=1; reason=smart-tracking; fi
   shift 4
   STALE_EVENTS=("$@")
   STALE_REQUESTS="$BATS_TEST_TMPDIR/events-requests"
@@ -124,7 +147,7 @@ api_get_camera_state() {
     local state=CONNECTED last_motion=0
     if (( FIELD_NOW == STALE_FIELD_START + 125 )); then state=DISCONNECTED; fi
     if (( FIELD_NOW >= STALE_FIELD_START + 30 )); then last_motion=$(( (STALE_FIELD_START + 30) * 1000 )); fi
-    _CACHED_CAM_STATE="{\"id\":\"cam-1\",\"state\":\"$state\",\"isSmartDetected\":true,\"isMotionDetected\":false,\"lastMotion\":$last_motion,\"smartDetectSettings\":{\"autoTrackingObjectTypes\":[\"person\"]}}"
+    _CACHED_CAM_STATE="{\"id\":\"cam-1\",\"name\":\"Overwatch\",\"state\":\"$state\",\"isSmartDetected\":true,\"isMotionDetected\":false,\"lastMotion\":$last_motion,\"smartDetectSettings\":{\"autoTrackingObjectTypes\":[\"person\"]}}"
   else
     activity_state
   fi
@@ -160,9 +183,9 @@ stale_latch_probe() {
   : > "$STALE_REQUESTS"
   local smart_flag_stale_since=1120
   # shellcheck disable=SC2034
-  local smart_latch_poll_failed=0
-  local on='{"id":"cam-1","state":"CONNECTED","isSmartDetected":true,"smartDetectSettings":{"autoTrackingObjectTypes":["person"]}}'
-  local off='{"id":"cam-1","state":"CONNECTED","isSmartDetected":false}'
+  local smart_latch_poll_failed=0 smart_latch_check_at=0
+  local on='{"id":"cam-1","name":"Overwatch","state":"CONNECTED","isSmartDetected":true,"smartDetectSettings":{"autoTrackingObjectTypes":["person"]}}'
+  local off='{"id":"cam-1","name":"Overwatch","state":"CONNECTED","isSmartDetected":false}'
   local explicit='{"id":"cam-1","state":"CONNECTED","isPtzAutoTracking":true,"isSmartDetected":true}'
   FIELD_NOW=1125
   case "$mode" in
@@ -178,14 +201,28 @@ stale_latch_probe() {
       stale_poll "$on"
       FIELD_NOW=1135
       stale_poll "$on"
+      FIELD_NOW=1140
+      stale_poll "$on"
       ;;
     fail)
       STALE_EVENTS=(curl curl none empty empty)
       local i
-      for (( i=0; i<5; i++ )); do
+      for (( i=0; i<9; i++ )); do
         stale_poll "$on"
         FIELD_NOW=$(( FIELD_NOW + 5 ))
       done
+      ;;
+    budget)
+      STALE_JQ_COUNTS="$BATS_TEST_TMPDIR/event-jq"
+      : > "$STALE_JQ_COUNTS"
+      local i
+      for (( i=0; i<12; i++ )); do
+        stale_poll "$on"
+        FIELD_NOW=$(( FIELD_NOW + 5 ))
+      done
+      local -a jq_calls=()
+      mapfile -t jq_calls < "$STALE_JQ_COUNTS"
+      printf '__event_jq=%s\n' "${#jq_calls[@]}"
       ;;
     explicit) stale_poll "$explicit" ;;
     outside) smart_flag_stale_since=0; stale_poll "$on" ;;

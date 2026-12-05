@@ -160,11 +160,13 @@ Edit `/data/ptz-patrol/config.json`:
 
 Activity holds check the camera at 5-second intervals. Smart detection and tracking do not use the motion-only cap. Set `max_smart_wait` to `0` to remove the smart hold cap.
 
-Patrol checks the camera's `smartDetectZone` events after 60 seconds if the Protect `isSmartDetected` flag causes the hold. The query includes events that started in the last hour. An event counts if it has no end time or ended in the last 30 seconds. Patrol waits at least 60 seconds between checks. Patrol does not make this request for short holds or ordinary polls.
+Patrol checks the camera's `smartDetectZone` events after 60 seconds if the Protect `isSmartDetected` flag causes the hold. The query starts at the earlier of two times: one hour before the check or two minutes before the hold started. An event counts if it has no end time or ended in the last 30 seconds. The minimum interval between checks is 60 seconds. Patrol does not make this request for short holds or ordinary polls.
 
 After two consecutive checks find no open event, patrol logs `Protect reports smart detection with no open smart event for <N>s — treating the flag as stale until it clears or a new smart event starts`. Patrol then ignores `isSmartDetected`, but still checks for motion and explicit tracking flags. A check error resets the count and keeps the hold.
 
-While the flag is stale and Protect reports it as `true`, patrol makes a maximum of one event request for each activity poll. If a request gives an error, patrol continues to ignore the flag. Patrol logs `New smart event — trusting the smart flag again` when it finds an open event that started after the flag became stale. If Protect reports the flag as `false`, patrol logs `Protect smart flag cleared` and stops the extra requests. A patrol restart also clears the stale state.
+While Protect reports a stale flag as `true`, patrol checks events for that camera. The minimum interval between checks is 10 seconds. The query starts at the time patrol set the latch. Patrol makes no request if an explicit tracking flag is active. If a request gives an error, patrol continues to ignore the stale flag.
+
+Patrol logs `New smart event — trusting the smart flag again` when it finds an open event that started after the flag became stale. If Protect reports the flag as `false` and no explicit tracking flag is active, patrol logs `Protect smart flag cleared` and stops these requests. A patrol restart also clears the stale state.
 
 Patrol logs the hold totals at 5-minute intervals. For example: `Still holding (tracking) after 5m — tracking 290s, smart 5s, motion 5s`. The hold-end log gives the final totals. The logs include unknown seconds only if the total is not zero. Each interval counts for the reason from the poll before it. The status webhook heartbeat and its `since` field do not change.
 

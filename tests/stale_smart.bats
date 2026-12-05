@@ -16,7 +16,7 @@ load stale_smart_helper
   assert_contains "$output" 'Activity hold ended after 125s (tracking 125s, smart 0s, motion 0s)'
   assert_contains "$output" '__goto=0 now=1125 requests=3'
   assert_contains "$output" '__poll now=1130 rc=1 known=1 smart=0 tracking=0'
-  assert_contains "$output" '__after_next requests=4'
+  assert_contains "$output" '__after_next requests=3'
 }
 
 @test "open event and exact 30-second end keep unlimited tracking hold" {
@@ -37,6 +37,15 @@ load stale_smart_helper
   assert_not_contains "$output" 'treating the flag as stale'
 }
 
+@test "long tracking hold includes an open event that started two hours before the check" {
+  run stale_hold_probe 0 9005 long 0
+  [ "$status" -eq 0 ]
+  assert_not_contains "$output" 'treating the flag as stale'
+  assert_contains "$output" '__events now=10000 url=/events?start=880000&end=10000000&types=smartDetectZone&cameras=cam-1'
+  assert_contains "$output" 'Activity hold ended after 9005s (tracking 9005s, smart 0s, motion 0s)'
+  assert_contains "$output" '__goto=0 now=10005 requests=150'
+}
+
 @test "failed corroboration resets the count and warns once per failure episode" {
   run stale_hold_probe 0 370 smart 0 none http curl none empty documents
   [ "$status" -eq 0 ]
@@ -53,7 +62,7 @@ load stale_smart_helper
 @test "a false flag clears the latch without an events request" {
   run stale_latch_probe clear
   [ "$status" -eq 0 ]
-  assert_contains "$output" 'info: Protect smart flag cleared'
+  assert_contains "$output" '[Overwatch] info: Protect smart flag cleared'
   assert_contains "$output" '__poll now=1125 rc=1 known=1 smart=0 tracking=0'
   assert_contains "$output" '__poll now=1130 rc=0 known=1 smart=1 tracking=1'
   assert_contains "$output" '__done latch=0 requests=0'
@@ -63,9 +72,9 @@ load stale_smart_helper
   run stale_latch_probe new
   [ "$status" -eq 0 ]
   assert_contains "$output" '__poll now=1125 rc=1 known=1 smart=0 tracking=0'
-  assert_contains "$output" 'info: New smart event — trusting the smart flag again'
-  [[ "$output" == *'__events now=1130'*'New smart event — trusting the smart flag again'*'__poll now=1130 rc=0 known=1 smart=1 tracking=1'* ]]
-  assert_contains "$output" '__poll now=1135 rc=0 known=1 smart=1 tracking=1'
+  assert_contains "$output" '__poll now=1130 rc=1 known=1 smart=0 tracking=0'
+  [[ "$output" == *'__events now=1135'*'[Overwatch] info: New smart event — trusting the smart flag again'*'__poll now=1135 rc=0 known=1 smart=1 tracking=1'* ]]
+  assert_contains "$output" '__poll now=1140 rc=0 known=1 smart=1 tracking=1'
   assert_contains "$output" '__done latch=0 requests=2'
 }
 
@@ -77,8 +86,18 @@ load stale_smart_helper
   local warnings=${output//Smart flag event check failed/§}
   warnings=${warnings//[^§]/}
   [ "$warnings" = '§§' ]
-  assert_contains "$output" '__poll now=1145 rc=1 known=1 smart=0 tracking=0'
+  assert_contains "$output" '__poll now=1165 rc=1 known=1 smart=0 tracking=0'
   assert_contains "$output" '__done latch=1120 requests=5'
+}
+
+@test "latched polls use the exact latch time and check six times in sixty seconds" {
+  run stale_latch_probe budget
+  [ "$status" -eq 0 ]
+  assert_contains "$output" '__events now=1125 url=/events?start=1120000&end=1125000&types=smartDetectZone&cameras=cam-1'
+  assert_contains "$output" '__events now=1175 url=/events?start=1120000&end=1175000&types=smartDetectZone&cameras=cam-1'
+  assert_contains "$output" '__poll now=1180 rc=1 known=1 smart=0 tracking=0'
+  assert_contains "$output" '__done latch=1120 requests=6'
+  assert_contains "$output" '__event_jq=0'
 }
 
 @test "motion keeps the same activity hold after smart tracking becomes stale" {
@@ -86,7 +105,7 @@ load stale_smart_helper
   [ "$status" -eq 0 ]
   assert_contains "$output" 'treating the flag as stale'
   assert_contains "$output" 'Activity hold ended after 140s (tracking 125s, smart 0s, motion 15s)'
-  assert_contains "$output" '__goto=0 now=1140 requests=5'
+  assert_contains "$output" '__goto=0 now=1140 requests=4'
 }
 
 @test "activity hold heartbeat gives reason totals at five and ten minutes" {
@@ -124,7 +143,7 @@ load stale_smart_helper
   run stale_latch_probe explicit
   [ "$status" -eq 0 ]
   assert_contains "$output" '__poll now=1125 rc=0 known=1 smart=1 tracking=1'
-  assert_contains "$output" '__done latch=1120 requests=1'
+  assert_contains "$output" '__done latch=1120 requests=0'
 }
 
 @test "field timeline resumes through a disconnect, trusts a new event, then latches again" {

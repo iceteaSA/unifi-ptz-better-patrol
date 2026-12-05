@@ -390,9 +390,9 @@ api_get_camera_state() {
 
 # Sets _LAST_SMART_EVENT_TYPES to the event types, or empty if no event matches.
 api_poll_smart_event() {
-  local cam_id=$1 now=$2 window=$3 recent=$4 after=${5:-0}
+  local cam_id=$1 now=$2 start=$3 recent=$4 after=${5:-0}
   _LAST_SMART_EVENT_TYPES=""
-  api_get "/events?start=$(( (now - window) * 1000 ))&end=$(( now * 1000 ))&types=smartDetectZone&cameras=$cam_id" || return 1
+  api_get "/events?start=$(( start * 1000 ))&end=$(( now * 1000 ))&types=smartDetectZone&cameras=$cam_id" || return 1
   [[ "$_LAST_HTTP_CODE" == 200 && "$_LAST_CURL_RC" == 0 ]] || return 1
   [[ "$_LAST_BODY" != '[]' ]] || return 0
 
@@ -489,29 +489,6 @@ is_tracking() {
   fi
   _LAST_ACTIVITY_KNOWN=1
 
-  if (( ${smart_flag_stale_since:-0} > 0 )); then
-    if [[ "$smart_detected" == false ]]; then
-      smart_flag_stale_since=0
-      smart_latch_poll_failed=0
-      log "$cam_id" "info" "Protect smart flag cleared"
-    elif [[ "$smart_detected" == true ]]; then
-      printf -v now_s '%(%s)T' -1
-      if api_poll_smart_event "$cam_id" "$now_s" 3600 30 "$smart_flag_stale_since"; then
-        smart_latch_poll_failed=0
-        if [[ -n "$_LAST_SMART_EVENT_TYPES" ]]; then
-          smart_flag_stale_since=0
-          log "$cam_id" "info" "New smart event — trusting the smart flag again"
-        fi
-      else
-        if (( smart_latch_poll_failed == 0 )); then
-          log "$cam_id" "warn" "Smart flag event check failed (HTTP $_LAST_HTTP_CODE, curl rc $_LAST_CURL_RC) — keeping stale flag ignored"
-        fi
-        smart_latch_poll_failed=1
-      fi
-      if (( smart_flag_stale_since > 0 )); then smart_detected=false; fi
-    fi
-  fi
-
   # Explicit tracking flag (firmware-dependent, may not exist)
   if [[ "$tracking" == "true" ]]; then
     _LAST_TRACKING_ACTIVE=1
@@ -520,11 +497,36 @@ is_tracking() {
   fi
   _LAST_TRACKING_ACTIVE=0
 
+  if (( ${smart_flag_stale_since:-0} > 0 )); then
+    if [[ "$smart_detected" == false ]]; then
+      smart_flag_stale_since=0
+      smart_latch_poll_failed=0
+      log "${camera_name:-$cam_id}" "info" "Protect smart flag cleared"
+    elif [[ "$smart_detected" == true ]]; then
+      printf -v now_s '%(%s)T' -1
+      if (( now_s - smart_latch_check_at >= 10 )); then
+        smart_latch_check_at=$now_s
+        if api_poll_smart_event "$cam_id" "$now_s" "$smart_flag_stale_since" 30 "$smart_flag_stale_since"; then
+          smart_latch_poll_failed=0
+          if [[ -n "$_LAST_SMART_EVENT_TYPES" ]]; then
+            smart_flag_stale_since=0
+            log "${camera_name:-$cam_id}" "info" "New smart event — trusting the smart flag again"
+          fi
+        else
+          if (( smart_latch_poll_failed == 0 )); then
+            log "$cam_id" "warn" "Smart flag event check failed (HTTP $_LAST_HTTP_CODE, curl rc $_LAST_CURL_RC) — keeping stale flag ignored"
+          fi
+          smart_latch_poll_failed=1
+        fi
+      fi
+      if (( smart_flag_stale_since > 0 )); then smart_detected=false; fi
+    fi
+  fi
+
   # Real-time smart detection boolean (person/vehicle/animal detected now)
   if [[ "$smart_detected" == "true" ]]; then
     _LAST_SMART_ACTIVE=1
-    # A poll that checked a new event already has corroboration.
-    [[ -n "$now_s" ]] || _LAST_SMART_INFERRED=1
+    _LAST_SMART_INFERRED=1
     if [[ "$tracking_capable" == "1" ]]; then
       _LAST_TRACKING_ACTIVE=1
     fi
