@@ -388,6 +388,28 @@ api_get_camera_state() {
 # Tracking / motion detection
 # ---------------------------------------------------------------------------
 
+# Sets _LAST_SMART_EVENT_TYPES to the event types, or empty if no event matches.
+api_poll_smart_event() {
+  local cam_id=$1 now=$2 start=$3 recent=$4 after=${5:-0}
+  _LAST_SMART_EVENT_TYPES=""
+  api_get "/events?start=$(( start * 1000 ))&end=$(( now * 1000 ))&types=smartDetectZone&cameras=$cam_id" || return 1
+  [[ "$_LAST_HTTP_CODE" == 200 && "$_LAST_CURL_RC" == 0 ]] || return 1
+  [[ "$_LAST_BODY" != '[]' ]] || return 0
+
+  _LAST_SMART_EVENT_TYPES=$(jq -rs --arg self "$cam_id" --argjson now "$(( now * 1000 ))" \
+    --argjson recent "$(( recent * 1000 ))" --argjson after "$(( after * 1000 ))" '
+      if length != 1 then error("invalid events") else .[0] end
+      | if type != "array" then error("invalid events") else . end
+      | map(select(type == "object" and .camera == $self and has("end"))
+        | select(.end == null or ((.end | type) == "number" and .end >= $now - $recent and .end <= $now))
+        | select($after == 0 or ((.start | type) == "number" and .start > $after and .start <= $now)))
+      | if length == 0 then empty else
+          [.[].smartDetectTypes[]? | select(type == "string" and length > 0)] | unique
+          | if length == 0 then "unknown" else join(",") end
+        end
+    ' <<< "$_LAST_BODY" 2>/dev/null)
+}
+
 # Returns 0 (true) if camera appears to be tracking or has recent activity.
 # Extracts all needed fields in a single jq call to minimise process spawning
 # on resource-constrained UniFi hardware.
@@ -410,6 +432,7 @@ api_get_camera_state() {
 #              Sets _LAST_ACTIVITY_KNOWN=1 only for a valid CONNECTED response.
 _LAST_SMART_ACTIVE=0
 _LAST_TRACKING_ACTIVE=1
+_LAST_SMART_INFERRED=0
 _LAST_ACTIVITY_KNOWN=0
 _LAST_CAM_NAME=""
 
@@ -418,8 +441,10 @@ is_tracking() {
   local last_goto_ts=${3:-0}
   local settle_seconds=${4:-0}
   local state=${5:-}
+  local now_s=""
   _LAST_SMART_ACTIVE=0
   _LAST_TRACKING_ACTIVE=1
+  _LAST_SMART_INFERRED=0
   _LAST_ACTIVITY_KNOWN=0
   _LAST_CAM_NAME=""
 
@@ -472,9 +497,36 @@ is_tracking() {
   fi
   _LAST_TRACKING_ACTIVE=0
 
+  if (( ${smart_flag_stale_since:-0} > 0 )); then
+    if [[ "$smart_detected" == false ]]; then
+      smart_flag_stale_since=0
+      smart_latch_poll_failed=0
+      log "${camera_name:-$cam_id}" "info" "Protect smart flag cleared"
+    elif [[ "$smart_detected" == true ]]; then
+      printf -v now_s '%(%s)T' -1
+      if (( now_s - smart_latch_check_at >= 10 )); then
+        smart_latch_check_at=$now_s
+        if api_poll_smart_event "$cam_id" "$now_s" "$smart_flag_stale_since" 30 "$smart_flag_stale_since"; then
+          smart_latch_poll_failed=0
+          if [[ -n "$_LAST_SMART_EVENT_TYPES" ]]; then
+            smart_flag_stale_since=0
+            log "${camera_name:-$cam_id}" "info" "New smart event — trusting the smart flag again"
+          fi
+        else
+          if (( smart_latch_poll_failed == 0 )); then
+            log "${camera_name:-$cam_id}" "warn" "Smart flag event check failed (HTTP $_LAST_HTTP_CODE, curl rc $_LAST_CURL_RC) — keeping stale flag ignored"
+          fi
+          smart_latch_poll_failed=1
+        fi
+      fi
+      if (( smart_flag_stale_since > 0 )); then smart_detected=false; fi
+    fi
+  fi
+
   # Real-time smart detection boolean (person/vehicle/animal detected now)
   if [[ "$smart_detected" == "true" ]]; then
     _LAST_SMART_ACTIVE=1
+    _LAST_SMART_INFERRED=1
     if [[ "$tracking_capable" == "1" ]]; then
       _LAST_TRACKING_ACTIVE=1
     fi
@@ -482,7 +534,7 @@ is_tracking() {
   fi
 
   # Capture time once for both motion checks below (avoid redundant date spawns).
-  local now_s; now_s=$(date +%s)
+  [[ -n "$now_s" ]] || now_s=$(date +%s)
 
   # Real-time motion boolean — but ignore if we're still within the settle
   # window after our own goto (motor movement triggers the sensor).

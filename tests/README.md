@@ -96,6 +96,8 @@ camera, and a missing, `null` or `true` value patrols it.
 
 `own_smart_event.bats` checks failed-goto holds for the PTZ's own events, face-only events, recent ends, request errors, the hold cap, and both retry call sites. It uses `own_smart_event_helper.bash` for virtual time and request and jq counters.
 
+`stale_smart.bats` uses `stale_smart_helper.bash` for virtual time and file-backed request counts. It checks the two-poll stale verdict, long holds, recent event ends, request errors, the latch request budget, latch recovery, motion fall-through, and hold heartbeats. The field timeline includes a disconnect and two new events.
+
 `homeview_test_helper.bash` supplies HomeView responses and counts home and position reads.
 
 `nadir_handoff.bats` checks startup validation, process counts, one-second sampling after tracking, and HomeView read retries and filtering. It checks selection of the steepest recent sample, the newest-sample tie rule, the age limit, crossing logs, and one decision per tracking stretch. It also checks sector selection, cue priority, event-time filters, cued status, patrol resume, and tracking gaps in one activity hold. It uses `nadir_handoff_helper.bash` for virtual time and file-backed counters.
