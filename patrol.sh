@@ -1841,7 +1841,6 @@ patrol_camera() {
               smart_misses=$(( smart_misses + 1 ))
               if (( smart_misses >= 2 )); then
                 printf -v smart_flag_stale_since '%(%s)T' -1
-                smart_latch_check_at=0
                 smart_misses=0
                 log "$cam_name" "warn" "Protect reports smart detection with no open smart event for ${waited}s — treating the flag as stale until it clears or a new smart event starts"
               fi

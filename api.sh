@@ -514,7 +514,7 @@ is_tracking() {
           fi
         else
           if (( smart_latch_poll_failed == 0 )); then
-            log "$cam_id" "warn" "Smart flag event check failed (HTTP $_LAST_HTTP_CODE, curl rc $_LAST_CURL_RC) — keeping stale flag ignored"
+            log "${camera_name:-$cam_id}" "warn" "Smart flag event check failed (HTTP $_LAST_HTTP_CODE, curl rc $_LAST_CURL_RC) — keeping stale flag ignored"
           fi
           smart_latch_poll_failed=1
         fi
