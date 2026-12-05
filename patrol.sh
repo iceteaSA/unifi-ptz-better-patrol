@@ -265,26 +265,10 @@ _patrol_wait_for_camera_settle() {
 # Returns 1 after a hold: the position is stale, so the caller checks it again
 # before any retry.
 _patrol_hold_own_smart_event() {
-  local poll_iv=${1:-5} now types poll_error held=0
+  local poll_iv=${1:-5} now held=0
   while true; do
     printf -v now '%(%s)T' -1
-    types=""; poll_error=0
-    api_get "/events?start=$(( (now - 120) * 1000 ))&end=$(( now * 1000 ))&types=smartDetectZone&cameras=$cam_id"
-    if [[ "$_LAST_HTTP_CODE" != 200 ]]; then
-      poll_error=1
-    elif [[ "$_LAST_BODY" != '[]' ]]; then
-      types=$(jq -rs --arg self "$cam_id" --argjson now "$(( now * 1000 ))" '
-        if length != 1 then error("invalid events") else .[0] end
-        | if type != "array" then error("invalid events") else . end
-        | map(select(type == "object" and .camera == $self and has("end"))
-          | select(.end == null or ((.end | type) == "number" and .end >= $now - 10000 and .end <= $now)))
-        | if length == 0 then empty else
-            [.[].smartDetectTypes[]? | select(type == "string" and length > 0)] | unique
-            | if length == 0 then "unknown" else join(",") end
-          end
-      ' <<< "$_LAST_BODY" 2>/dev/null) || poll_error=1
-    fi
-    if (( poll_error )); then
+    if ! api_poll_smart_event "$cam_id" "$now" 120 10; then
       if (( own_event_poll_failed == 0 )); then
         log "$cam_name" "warn" "Own smart event check failed (HTTP $_LAST_HTTP_CODE, curl rc $_LAST_CURL_RC) — keeping goto retry behaviour"
       fi
@@ -292,7 +276,7 @@ _patrol_hold_own_smart_event() {
       return "$held"
     fi
     own_event_poll_failed=0
-    if [[ -z "$types" ]]; then
+    if [[ -z "$_LAST_SMART_EVENT_TYPES" ]]; then
       own_event_since=0
       own_event_capped=0
       return "$held"
@@ -300,7 +284,7 @@ _patrol_hold_own_smart_event() {
     printf -v now '%(%s)T' -1
     if (( own_event_since == 0 )); then
       own_event_since=$now
-      log "$cam_name" "info" "Goto target not acquired — own smart event ($types) open; holding instead of re-issuing"
+      log "$cam_name" "info" "Goto target not acquired — own smart event ($_LAST_SMART_EVENT_TYPES) open; holding instead of re-issuing"
     fi
     if (( max_smart_wait > 0 && now - own_event_since >= max_smart_wait )); then
       if (( own_event_capped == 0 )); then
@@ -1558,6 +1542,7 @@ patrol_camera() {
   local goto_retry_count=0
   local goto_retry_limit=2
   local own_event_since=0 own_event_poll_failed=0 own_event_capped=0
+  local smart_flag_stale_since=0 smart_latch_poll_failed=0 smart_hold_poll_failed=0
   local external_control_until=0 hold_started_at=0 hold_extended=0
   local hold_home_pan=-1 hold_home_tilt=-1 hold_home_zoom=-1 hold_home_streak=0
   local -a hold_previous_position=()
@@ -1803,6 +1788,7 @@ patrol_camera() {
     local slot="${presets[$idx]}"
     local waited=0
     local hold_reason motion_only_seconds=0 hold_had_tracking=0
+    local smart_misses=0 smart_check_at=0 smart_now unknown_info=""
     local nadir_home_known=0 nadir_decided=0 nadir_sample_at=0 nadir_pan=0 nadir_tilt=0 nadir_zoom=0
     local nadir_home_pan="" nadir_home_tilt="" nadir_home_zoom=""
     local -a nadir_ring=()
@@ -1835,6 +1821,35 @@ patrol_camera() {
       elif [[ "$hold_reason" == tracking || "$hold_reason" == smart ]] && (( max_smart_wait > 0 && waited >= max_smart_wait )); then
         log "$cam_name" "warn" "Max smart wait (${max_smart_wait}s) hit while $hold_reason active — advancing anyway"
         break
+      fi
+      if (( waited > 0 && waited % 300 == 0 )); then
+        (( unknown_seconds == 0 )) || unknown_info=", unknown ${unknown_seconds}s"
+        log "$cam_name" "info" "Still holding ($hold_reason) after $(( waited / 60 ))m — tracking ${tracking_seconds}s, smart ${smart_seconds}s, motion ${motion_seconds}s${unknown_info}"
+      fi
+      if (( _LAST_SMART_INFERRED && waited >= 60 )); then
+        printf -v smart_now '%(%s)T' -1
+        if (( smart_now - smart_check_at >= 60 )); then
+          smart_check_at=$smart_now
+          if api_poll_smart_event "$cam_id" "$smart_now" 3600 30; then
+            smart_hold_poll_failed=0
+            if [[ -n "$_LAST_SMART_EVENT_TYPES" ]]; then
+              smart_misses=0
+            else
+              smart_misses=$(( smart_misses + 1 ))
+              if (( smart_misses >= 2 )); then
+                printf -v smart_flag_stale_since '%(%s)T' -1
+                smart_misses=0
+                log "$cam_name" "warn" "Protect reports smart detection with no open smart event for ${waited}s — treating the flag as stale until it clears or a new smart event starts"
+              fi
+            fi
+          else
+            smart_misses=0
+            if (( smart_hold_poll_failed == 0 )); then
+              log "$cam_name" "warn" "Smart flag event check failed (HTTP $_LAST_HTTP_CODE, curl rc $_LAST_CURL_RC) — keeping activity hold"
+            fi
+            smart_hold_poll_failed=1
+          fi
+        fi
       fi
       # Charge each sleep to the last known reason, not the next response.
       # Unknown time pauses motion-only seconds; only smart activity resets them.
@@ -1889,7 +1904,6 @@ patrol_camera() {
       fi
     done
     if (( waited > 0 )); then
-      local unknown_info=""
       (( unknown_seconds == 0 )) || unknown_info=", unknown ${unknown_seconds}s"
       log "$cam_name" "info" "Activity hold ended after ${waited}s (tracking ${tracking_seconds}s, smart ${smart_seconds}s, motion ${motion_seconds}s${unknown_info})"
     fi
