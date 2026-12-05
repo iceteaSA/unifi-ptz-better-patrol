@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.9.4](https://github.com/iceteaSA/unifi-ptz-better-patrol/compare/v1.9.3...v1.9.4) (2026-12-05)
+
+
+### Bug Fixes
+
+* release patrol from a stale Protect smart flag ([#48](https://github.com/iceteaSA/unifi-ptz-better-patrol/issues/48)) ([d610a78](https://github.com/iceteaSA/unifi-ptz-better-patrol/commit/d610a78b6a21de9caa0890451063d236211932b9))
+
 ## [1.9.3](https://github.com/iceteaSA/unifi-ptz-better-patrol/compare/v1.9.2...v1.9.3) (2026-12-01)
 
 
