@@ -102,8 +102,9 @@ old=1008 1970-01-01T00:16:48Z slot=0 confirmed=position camera=Overwatch' ]
   run move_record_probe cam-1 $'North\nGate #abc123'
   assert_contains "$output" '__record=0'
   [ "$(move_file)" = '1000 1970-01-01T00:16:40Z slot=3 confirmed=position camera=North Gate #abc123' ]
-  run move_record_probe ../escape North
+  # Without a check, mv accepts this id and puts the temp file in the parent.
+  run move_record_probe .. North
   assert_contains "$output" '__record=0'
   assert_contains "$output" 'Cannot write the last good move'
-  [ ! -e "$GOOD_MOVE_DIR/../escape" ]
+  [ ! -e "$GOOD_MOVE_DIR/../.tmp-.." ]
 }
