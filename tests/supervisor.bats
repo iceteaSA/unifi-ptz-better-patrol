@@ -7,11 +7,14 @@ load supervisor_helper
   assert_contains "$output" 'auto_discover is disabled'
   assert_contains "$output" 'Shutdown complete'
   [ "$status" -eq 1 ]
+  # No login for a configuration that cannot patrol, and a slow restart.
+  [ "$(supervisor_trace)" = 'main-sleep 300 at 1000' ]
 }
 
 @test "a strict-shell stop exits with a nonzero status" {
-  run supervisor_probe '{"rediscovery_interval_seconds":"unset_name"}'
-  assert_contains "$output" 'unset_name: unbound variable'
+  run supervisor_probe '{}' SUP_JQ_FAILS_ON='.[0].id'
+  assert_contains "$output" 'Found 1 PTZ camera(s)'
+  assert_not_contains "$output" 'patrol launched'
   assert_contains "$output" 'Shutdown complete'
   [ "$status" -ne 0 ]
 }
@@ -26,6 +29,8 @@ load supervisor_helper
 @test "the end of all camera processes without re-discovery is not a clean exit" {
   run supervisor_probe '{"rediscovery_interval_seconds":0}' SUP_CHILD_DIES=1
   assert_contains "$output" 'patrol launched'
+  assert_contains "$output" 'All camera processes ended'
+  assert_contains "$(supervisor_trace)" 'main-sleep 300 at 1000'
   assert_contains "$output" 'Shutdown complete'
   [ "$status" -eq 1 ]
 }
@@ -116,4 +121,30 @@ load supervisor_helper
   assert_contains "$trace" $'main-login 3 failed\ncameras 3 CONNECTED'
   first=${output#*patrol launched}
   assert_contains "$first" 'patrol launched'
+}
+
+@test "an invalid local configuration sends no login and restarts slowly" {
+  local config
+  for config in '{"defaults":[]}' '{"camera_overrides":"x"}' '{"camera_overrides":{"cam1":"x"}}' \
+    '{"rediscovery_interval_seconds":"unset_name"}' '{"reauth_seconds":-5}' '{"nvr_address":null}'; do
+    run supervisor_probe "$config"
+    [ "$status" -eq 1 ]
+    assert_contains "$output" 'waiting 300s before exit'
+    [ "$(supervisor_trace)" = 'main-sleep 300 at 1000' ]
+  done
+}
+
+@test "a valid configuration passes the local check" {
+  run supervisor_probe '{"rediscovery_interval_seconds":"600","reauth_seconds":3600.0,"camera_overrides":{"cam1":{},"cam2":null}}' SUP_STOP_ON='main-sleep 600'
+  [ "$status" -eq 0 ]
+  assert_contains "$output" 'patrol launched'
+}
+
+@test "disabled cameras without re-discovery keep the service idle after one login" {
+  run supervisor_probe '{"rediscovery_interval_seconds":0,"defaults":{"enabled":false}}' SUP_STOP_ON='main-sleep 300 at 1600'
+  [ "$status" -eq 0 ]
+  assert_contains "$output" 'No camera to patrol and re-discovery is off'
+  local rest=${output#*No camera to patrol}
+  assert_not_contains "$rest" 'No camera to patrol'
+  [ "$(supervisor_trace)" = $'main-login 1 ok\ncameras 1 CONNECTED\nmain-sleep 300 at 1000\nmain-sleep 300 at 1300\nmain-sleep 300 at 1600' ]
 }

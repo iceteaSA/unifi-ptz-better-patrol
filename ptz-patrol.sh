@@ -79,7 +79,15 @@ shutdown() {
 # Main: init, discover, launch
 # ---------------------------------------------------------------------------
 
-api_init
+# systemd starts this service again after each exit. The wait keeps the restart
+# rate low while the configuration cannot work.
+exit_slowly() {
+  log "main" "error" "$1 — waiting 300s before exit"
+  sleep 300
+  exit 1
+}
+
+api_init || exit_slowly "Cannot initialize"
 _STATUS_VERSION=$(get_install_version)
 
 # The first upgrade from an older version runs the older installer, which does
@@ -94,15 +102,26 @@ trap 'shutdown 0' SIGTERM SIGINT
 # all camera processes ended, so report a failure and let systemd start again.
 trap 'exit_rc=$?; shutdown "$(( exit_rc > 0 ? exit_rc : 1 ))"' EXIT
 
+# Check the local configuration before the first login. A value that stops the
+# script later would cause one login for each restart.
+auto_discover=$(cfg 'if .auto_discover == null then true else .auto_discover end') || auto_discover=""
+if [[ "$auto_discover" != "true" ]]; then
+  exit_slowly "auto_discover is disabled, enable it in config.json to use patrol"
+fi
+config_valid=$(cfg '
+  def seconds: tostring | test("^[0-9]+$");
+  (.defaults | type == "object")
+  and ((.camera_overrides // {}) | type == "object" and all(.[]; . == null or . == false or type == "object"))
+  and ((.reauth_seconds // 3600) | seconds)
+  and ((.rediscovery_interval_seconds // 600) | seconds)
+') || config_valid=false
+if [[ "$config_valid" != "true" ]]; then
+  exit_slowly "Invalid defaults, camera_overrides, reauth_seconds, or rediscovery_interval_seconds in config.json"
+fi
+
 _patrol_prepare_good_moves
 
 api_auth_until_ready
-
-auto_discover=$(cfg '.auto_discover // true')
-if [[ "$auto_discover" != "true" ]]; then
-  log "main" "error" "auto_discover is disabled — enable it in config.json to use patrol"
-  exit 1
-fi
 
 log "main" "info" "ptz-patrol $_STATUS_VERSION starting"
 log "main" "info" "Discovering PTZ cameras..."
@@ -301,6 +320,12 @@ if (( rediscovery_interval > 0 )); then
     done
   done
 else
+  if (( ${#_CHILD_PIDS[@]} == 0 )); then
+    # An exit would only cause a restart and one more login each time.
+    log "main" "warn" "No camera to patrol and re-discovery is off — idle until the next service restart"
+    while true; do sleep 300; done
+  fi
   # No re-discovery — just wait for children (shutdown trap handles SIGTERM)
   wait
+  exit_slowly "All camera processes ended"
 fi
