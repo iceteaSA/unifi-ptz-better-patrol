@@ -6,6 +6,7 @@ source "$BATS_TEST_DIRNAME/field_test_helper.bash"
 RETRY_FAILS=1
 RETRY_PAUSE_UNTIL=0
 RETRY_STEP_AT=0
+RETRY_CLOSE_AT=99999
 RETRY_END=1300
 
 printf() {
@@ -25,7 +26,7 @@ api_patch() {
   if (( ${#lines[@]} <= RETRY_FAILS )); then printf 503; else printf 200; fi
 }
 
-is_within_schedule() { (( FIELD_NOW >= RETRY_PAUSE_UNTIL )); }
+is_within_schedule() { (( FIELD_NOW >= RETRY_PAUSE_UNTIL && FIELD_NOW < RETRY_CLOSE_AT )); }
 
 sleep() {
   FIELD_NOW=$(( FIELD_NOW + $1 ))
@@ -46,4 +47,18 @@ tracking_retry_probe() {
   local -a times=()
   mapfile -t times < "$BATS_TEST_TMPDIR/patches"
   printf '__patches=%s\n' "${times[*]}"
+}
+
+RETRY_SMART_UNTIL=0
+
+retry_state() {
+  _CACHED_CAM_STATE='{"id":"cam-1","state":"CONNECTED"}'
+  if (( FIELD_NOW < RETRY_SMART_UNTIL )); then
+    _CACHED_CAM_STATE='{"id":"cam-1","state":"CONNECTED","isSmartDetected":true}'
+  fi
+}
+api_get_camera_state() { retry_state; }
+api_get_with_retry() {
+  retry_state
+  _LAST_BODY=$_CACHED_CAM_STATE
 }

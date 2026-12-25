@@ -8,12 +8,15 @@ REFRESH_MOVED_AT=99999
 REFRESH_MOVED_PAN=9000
 REFRESH_STEP_AT=0
 REFRESH_UNREADABLE=0
+REFRESH_UNREADABLE_FROM=1048
+REFRESH_UNREADABLE_TO=1065
+REFRESH_SLOT0=""
 
 # An unreadable dwell leaves the first position check to the top of the loop.
 _refresh_state_definition=$(declare -f api_get_camera_state)
 eval "${_refresh_state_definition/api_get_camera_state/_refresh_capped_state}"
 api_get_camera_state() {
-  if (( REFRESH_UNREADABLE && FIELD_NOW > 1048 && FIELD_NOW < 1065 )); then return 1; fi
+  if (( REFRESH_UNREADABLE && FIELD_NOW > REFRESH_UNREADABLE_FROM && FIELD_NOW < REFRESH_UNREADABLE_TO )); then return 1; fi
   _refresh_capped_state
 }
 
@@ -36,6 +39,11 @@ api_get_preset_positions() {
     return
   fi
   refresh_pan 4
+  # The later replies omit slot 0 or give it unusable coordinates.
+  if [[ -n "$REFRESH_SLOT0" ]] && (( ${#lines[@]} > 1 )); then
+    printf '[%s{"slot":4,"pan":%s,"tilt":10000,"zoom":97},{"slot":2,"pan":17000,"tilt":10000,"zoom":97}]' "${REFRESH_SLOT0#omit}" "$REFRESH_PAN"
+    return
+  fi
   printf '[{"slot":0,"pan":7000,"tilt":10000,"zoom":97},{"slot":4,"pan":%s,"tilt":10000,"zoom":97},{"slot":2,"pan":17000,"tilt":10000,"zoom":97}]' "$REFRESH_PAN"
 }
 

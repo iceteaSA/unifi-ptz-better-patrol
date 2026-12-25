@@ -31,7 +31,7 @@ load supervisor_helper
 }
 
 @test "one failed login in the re-discovery loop does not stop the supervisor" {
-  run supervisor_probe '{"reauth_seconds":100}' SUP_LOGIN_FAILS=2 SUP_STOP_ON='cameras 2 CONNECTED'
+  run supervisor_probe '{"reauth_seconds":100}' SUP_LOGIN_FAILS=2 SUP_STOP_ON='main-login 3 ok'
   assert_contains "$output" 'Auth failed — no device token in login reply (HTTP 503)'
   [ "$status" -eq 0 ]
   local trace
@@ -103,4 +103,17 @@ load supervisor_helper
   [ "$status" -eq 0 ]
   assert_contains "$output" 'Cannot create the last-good-move directory'
   assert_contains "$output" 'patrol launched'
+}
+
+@test "discovery relaunches a dead camera process while login renewal fails" {
+  run supervisor_probe '{"reauth_seconds":100}' SUP_CHILD_DIES=1 SUP_LOGIN_FAILS='2 3 4' SUP_STOP_ON='main-login 4 failed'
+  [ "$status" -eq 0 ]
+  assert_contains "$output" 'will relaunch on next discovery'
+  local trace first
+  trace=$(supervisor_trace)
+  assert_not_contains "$trace" 'main-login 2 ok'
+  assert_contains "$trace" $'main-login 2 failed\ncameras 2 CONNECTED'
+  assert_contains "$trace" $'main-login 3 failed\ncameras 3 CONNECTED'
+  first=${output#*patrol launched}
+  assert_contains "$first" 'patrol launched'
 }

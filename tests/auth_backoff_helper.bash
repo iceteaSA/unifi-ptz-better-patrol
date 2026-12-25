@@ -35,8 +35,9 @@ backoff_report() {
   local headers cookie
   rm -f "$AUTH_AUDIT_DIR"/request.*
   api_get /cameras
-  headers=$(< "$AUTH_AUDIT_DIR/request.headers")
-  cookie=$(< "$AUTH_AUDIT_DIR/request.cookie")
+  headers="" cookie=""
+  [[ ! -f "$AUTH_AUDIT_DIR/request.headers" ]] || headers=$(< "$AUTH_AUDIT_DIR/request.headers")
+  [[ ! -f "$AUTH_AUDIT_DIR/request.cookie" ]] || cookie=$(< "$AUTH_AUDIT_DIR/request.cookie")
   builtin printf '__%s logins=%s headers=%s cookie=%s\n' "$1" "$(backoff_logins)" "${headers//$'\n'/|}" "$cookie"
 }
 
@@ -165,4 +166,127 @@ backoff_hold_probe() {
     builtin printf '%s' "$code"
   }
   patrol_camera cam1 Cam '{"presets":[{"slot":0},{"slot":1}]}'
+}
+
+# A directory at the state path makes each write fail, also for root.
+backoff_unwritable_probe() {
+  local ignored
+  backoff_prepare || return
+  rm -f "$_COOKIE_TEMP.wait"
+  mkdir "$_COOKIE_TEMP.wait"
+  AUTH_MODE=rate-limited
+  backoff_time 4600
+  ignored=$(api_auth) || true
+  builtin printf '__subshell logins=%s\n' "$(backoff_logins)"
+  api_auth || true
+  api_auth || true
+  api_auth || true
+  builtin printf '__same_second logins=%s\n' "$(backoff_logins)"
+  backoff_time 4610
+  ignored=$(api_auth) || true
+  builtin printf '__subshell_due logins=%s\n' "$(backoff_logins)"
+  api_auth || true
+  builtin printf '__due logins=%s\n' "$(backoff_logins)"
+  backoff_time 4629
+  api_auth || true
+  builtin printf '__doubled logins=%s\n' "$(backoff_logins)"
+  rmdir "$_COOKIE_TEMP.wait"
+  AUTH_MODE=success
+  backoff_time 4630
+  api_auth || return
+  builtin printf '__recovered logins=%s stored=%s\n' "$(backoff_logins)" "$([[ -f "$_COOKIE_TEMP.wait" ]] && echo yes || echo no)"
+}
+
+# Argument: the file whose rename fails (headers or cookie).
+backoff_publish_probe() {
+  local fails=$1
+  backoff_prepare || return
+  # shellcheck disable=SC2329 # _api_login calls this stub.
+  mv() {
+    if [[ "$fails" == headers && "$*" == *"$_AUTH_HEADERS_TEMP.new"* ]]; then return 1; fi
+    if [[ "$fails" == cookie && "$*" == *"$_COOKIE_TEMP.new"* ]]; then return 1; fi
+    command mv "$@"
+  }
+  backoff_second_session
+  backoff_time 4600
+  api_ensure_auth || builtin printf '__rejected last_auth=%s\n' "$_LAST_AUTH"
+  backoff_report after
+  unset -f mv
+  backoff_time 4609
+  api_ensure_auth || true
+  builtin printf '__waiting logins=%s\n' "$(backoff_logins)"
+  backoff_time 4610
+  api_ensure_auth || return
+  backoff_report renewed
+}
+
+# Arguments: end time, then the paths that always answer HTTP 403.
+# Logins always work. One poll occurs in each 5 seconds of virtual time.
+backoff_denied_probe() {
+  local end=$1 path url
+  shift
+  local denied=" $* " now position
+  backoff_prepare || return
+  # shellcheck disable=SC2329 # The retry wrappers call these stubs.
+  sleep() { local at; at=$(< "$BACKOFF_NOW_FILE"); backoff_time "$(( at + $1 ))"; }
+  # shellcheck disable=SC2329
+  curl() {
+    if [[ "$*" == */api/auth/login* ]]; then command curl "$@"; return; fi
+    local out="" code=200
+    url=${*: -1}
+    while (( $# )); do
+      case "$1" in -o) out=$2 ;; https://*) url=$1 ;; esac
+      shift
+    done
+    path=${url#*/proxy/protect/api}
+    [[ "$denied" != *" $path "* ]] || code=403
+    [[ ! -f "$BATS_TEST_TMPDIR/session-lost" ]] || code=401
+    [[ "$out" == /dev/null ]] || builtin printf '{}' > "$out"
+    builtin printf '%s' "$code"
+  }
+  now=1000
+  while (( now < end )); do
+    api_get_with_retry /cameras/cam1 2 3 >/dev/null || true
+    position=$(api_get_ptz_position cam1)
+    builtin printf '%s' "$position" >/dev/null
+    api_post_with_retry /cameras/cam1/ptz/goto/$(( now % 3 )) 2 3 >/dev/null || true
+    sleep 5
+    now=$(< "$BACKOFF_NOW_FILE")
+  done
+  builtin printf '__denied logins=%s failures=%s\n' "$(backoff_logins)" "$_CONSECUTIVE_FAILURES"
+}
+
+# After one denied endpoint, the session itself ends. The camera read must log in.
+backoff_session_lost_probe() {
+  backoff_denied_probe 1200 /cameras/cam1/ptz/position || return
+  : > "$BATS_TEST_TMPDIR/session-lost"
+  api_get_with_retry /cameras/cam1 1 3 >/dev/null || true
+  builtin printf '__lost logins=%s\n' "$(backoff_logins)"
+}
+
+# The session ends two times, 100 seconds apart. Each time a login corrects it.
+backoff_corrected_probe() {
+  local lost="$BATS_TEST_TMPDIR/session-lost"
+  # shellcheck disable=SC2329 # The retry wrapper calls these stubs.
+  sleep() { local at; at=$(< "$BACKOFF_NOW_FILE"); backoff_time "$(( at + $1 ))"; }
+  # shellcheck disable=SC2329
+  curl() {
+    if [[ "$*" == */api/auth/login* ]]; then
+      rm -f "$lost"
+      command curl "$@"
+      return
+    fi
+    local out=""
+    while (( $# )); do [[ "$1" != -o ]] || out=$2; shift; done
+    builtin printf '{}' > "$out"
+    if [[ -f "$lost" ]]; then builtin printf 401; else builtin printf 200; fi
+  }
+  backoff_prepare || return
+  local at
+  for at in 1100 1200; do
+    backoff_time "$at"
+    : > "$lost"
+    api_get_with_retry /cameras/cam1 2 3 >/dev/null || builtin printf '__failed at=%s\n' "$at"
+  done
+  builtin printf '__corrected logins=%s\n' "$(backoff_logins)"
 }

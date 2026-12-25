@@ -23,6 +23,19 @@ sup_count() {
   SUP_COUNT=${#seen}
 }
 
+# The main process must see a dead child at a fixed point of the timeline.
+sup_wait_for_children() {
+  local try pid alive
+  for (( try = 0; try < 200; try++ )); do
+    alive=0
+    for pid in "${_CHILD_PIDS[@]}"; do
+      if kill -0 "$pid" 2>/dev/null; then alive=1; fi
+    done
+    (( alive )) || return 0
+    command sleep 0.05
+  done
+}
+
 sup_stop() { kill -"${1:-TERM}" "$$"; }
 
 sleep() {
@@ -36,6 +49,7 @@ sleep() {
   builtin printf 'main-sleep %s at %s\n' "$1" "$now" >> "$SUP_DIR/trace"
   builtin printf '%s\n' "$(( now + $1 ))" > "$SUP_DIR/now"
   command sleep 0.05
+  if [[ "${SUP_CHILD_DIES:-0}" == 1 ]]; then sup_wait_for_children; fi
   sup_count sleep
   if [[ -n "${SUP_STOP_ON:-}" && "$(< "$SUP_DIR/trace")" == *"$SUP_STOP_ON"* ]]; then sup_stop; fi
   if (( SUP_COUNT > ${SUP_SLEEP_LIMIT:-40} )); then
@@ -44,13 +58,19 @@ sleep() {
   fi
 }
 
+# A failure here stops the script through its strict shell options.
+jq() {
+  if [[ -n "${SUP_JQ_FAILS_ON:-}" && "$*" == *"$SUP_JQ_FAILS_ON"* ]]; then return 5; fi
+  command jq "$@"
+}
+
 curl() {
-  local url="" out="" headers="" cookie="" write_code=0 code=200 body='{}' who
+  local url="" out="" headers="" cookie="" jar="" write_code=0 code=200 body='{}' who
   while (( $# )); do
     case "$1" in
       -o) out=$2; shift ;;
       -D) headers=$2; shift ;;
-      -c) cookie=${2%.new}; shift ;;
+      -c) jar=$2 cookie=${2%.new}; shift ;;
       -w) write_code=1; shift ;;
       -X|-H|-b|-d|--header|--connect-timeout|--max-time|--data-binary) shift ;;
       https://*) url=$1 ;;
@@ -70,6 +90,7 @@ curl() {
         builtin printf '%s-login %s failed\n' "$who" "$SUP_COUNT" >> "$SUP_DIR/trace"
       else
         body='{"deviceToken":"t"}'
+        builtin printf 'jar\n' > "$jar"
         builtin printf '%s-login %s ok\n' "$who" "$SUP_COUNT" >> "$SUP_DIR/trace"
       fi
       ;;

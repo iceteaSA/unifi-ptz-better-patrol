@@ -14,6 +14,11 @@ for argument in "$@"; do
 done
 if (( auth )); then
   printf 'login\n' >> "$AUTH_AUDIT_DIR/logins"
+  if [[ "$AUTH_MODE" == no-cookie ]]; then
+    printf '# Netscape HTTP Cookie File\n\n' > "$jar"
+    printf 'HTTP/1.1 200 OK\r\nX-CSRF-Token: %s\r\n\r\n' "$AUTH_CSRF" > "$headers"
+    printf '{"deviceToken":"%s"}' "$AUTH_TOKEN"; exit 0
+  fi
   # The server can also set a cookie in a rejected login reply.
   if [[ "$AUTH_MODE" == success ]]; then printf 'jar-%s' "$AUTH_TOKEN" > "$jar"; else printf 'jar-%s' "$AUTH_MODE" > "$jar"; fi
   if [[ " $* " == *' --data-binary @- '* ]]; then

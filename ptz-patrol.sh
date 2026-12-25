@@ -288,8 +288,9 @@ if (( rediscovery_interval > 0 )); then
     done
     _CHILD_PIDS=("${_LIVE_PIDS[@]}")
 
-    # A failed login must not stop the camera processes, which log in themselves.
-    api_ensure_auth || continue
+    # Protect can still accept the old session after a failed login. Discovery
+    # must also run then, because it starts dead camera processes again.
+    api_ensure_auth || true
 
     log "main" "debug" "Re-discovering PTZ cameras..."
     new_cameras=$(discover_ptz_cameras) || continue
