@@ -98,6 +98,14 @@ camera, and a missing, `null` or `true` value patrols it.
 
 `stale_smart.bats` uses `stale_smart_helper.bash` for virtual time and file-backed request counts. It checks the two-poll stale verdict, long holds, recent event ends, request errors, the latch request budget, latch recovery, motion fall-through, and hold heartbeats. The field timeline includes a disconnect and two new events.
 
+`supervisor.bats` runs the real `ptz-patrol.sh` with the stubs in `fixtures/supervisor-env`, which bash loads through `BASH_ENV`. It checks exit statuses, startup retries, failed logins, and the last-good-move directory. Only sleeps of the main process move the virtual clock.
+
+`auth_backoff.bats` checks the login delay, its reset, its use across command substitutions, the retained session after a failed login, and the login count in one hour of an activity hold.
+
+`capped_hold.bats` checks the next slot after a capped hold without dynamic auto-tracking. `tracking_retry.bats` checks the time between auto-tracking enable attempts.
+
+`good_move.bats` checks the last-good-move line, its UTC time, the rename, and patrol with a read-only directory. `test_helper.bash` sets `GOOD_MOVE_DIR` to the temp directory of each test.
+
 `homeview_test_helper.bash` supplies HomeView responses and counts home and position reads.
 
 `nadir_handoff.bats` checks startup validation, process counts, one-second sampling after tracking, and HomeView read retries and filtering. It checks selection of the steepest recent sample, the newest-sample tie rule, the age limit, crossing logs, and one decision per tracking stretch. It also checks sector selection, cue priority, event-time filters, cued status, patrol resume, and tracking gaps in one activity hold. It uses `nadir_handoff_helper.bash` for virtual time and file-backed counters.

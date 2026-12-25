@@ -5,6 +5,56 @@ SCRIPT_DIR="${SCRIPT_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
 source "$SCRIPT_DIR/api.sh"
 source "$SCRIPT_DIR/discover.sh"
 
+# One file for each camera, for a watch outside of this service.
+GOOD_MOVE_DIR="${GOOD_MOVE_DIR:-/run/ptz-patrol/last-good-move}"
+_GOOD_MOVE_WARNED_AT=0
+
+# ---------------------------------------------------------------------------
+# Last good move
+# ---------------------------------------------------------------------------
+
+# Make the directory and remove temp files from an interrupted write. Keep the
+# camera files: their old times tell the watch how long a camera did not move.
+_patrol_prepare_good_moves() {
+  if ! ( umask 022; mkdir -p "$GOOD_MOVE_DIR" && chmod 0755 "$GOOD_MOVE_DIR" ) 2>/dev/null; then
+    log "main" "warn" "Cannot create the last-good-move directory $GOOD_MOVE_DIR — patrol continues without it"
+    return 0
+  fi
+  rm -f "$GOOD_MOVE_DIR"/.tmp-* 2>/dev/null || true
+}
+
+# TZ is local to this function, because log times use the zone of the recorder.
+_patrol_utc_time() {
+  local -x TZ=UTC0
+  printf -v "$1" '%(%Y-%m-%dT%H:%M:%SZ)T' "$2"
+}
+
+# Arguments: slot confirmed (position|http). Reads cam_id and cam_name from the
+# caller. Always returns 0: a write failure must not change the patrol.
+_patrol_record_good_move() {
+  local slot=$1 confirmed=$2 now utc name temp
+  # A HomeView baseline can also become acquired, but it is not a commanded slot.
+  (( slot >= 0 )) || return 0
+  printf -v now '%(%s)T' -1
+  _patrol_utc_time utc "$now"
+  name=${cam_name//[[:cntrl:]]/ }
+  # The id comes from Protect and becomes a file name.
+  if [[ "$cam_id" =~ ^[A-Za-z0-9_-]+$ ]] && (
+    umask 022
+    temp="$GOOD_MOVE_DIR/.tmp-$cam_id"
+    # exec keeps this to one new process. The rename hides partial content.
+    printf '%s %s slot=%s confirmed=%s camera=%s\n' "$now" "$utc" "$slot" "$confirmed" "$name" > "$temp" &&
+      exec mv -f "$temp" "$GOOD_MOVE_DIR/$cam_id"
+  ) 2>/dev/null; then
+    return 0
+  fi
+  if (( _GOOD_MOVE_WARNED_AT == 0 || now - _GOOD_MOVE_WARNED_AT >= 3600 || now < _GOOD_MOVE_WARNED_AT )); then
+    _GOOD_MOVE_WARNED_AT=$now
+    log "$cam_name" "warn" "Cannot write the last good move to $GOOD_MOVE_DIR — patrol continues"
+  fi
+  return 0
+}
+
 # ---------------------------------------------------------------------------
 # Manual control detection
 # ---------------------------------------------------------------------------
@@ -1735,6 +1785,9 @@ patrol_camera() {
       local external_controlled=0
       is_externally_controlled "$cam_id" "$cam_name" "$settle_seconds" "$last_goto_ts" "$expected_pan" "$expected_tilt" "$expected_zoom" "$acquisition_state" "$acquisition_streak" "$goto_start"
       external_controlled=$?
+      if [[ "$acquisition_state" == acquiring && "$_LAST_ACQUISITION_STATE" == acquired ]]; then
+        _patrol_record_good_move "$last_commanded_slot" position
+      fi
       acquisition_state="$_LAST_ACQUISITION_STATE"
       acquisition_streak=$_LAST_ACQUISITION_STREAK
       if (( _LAST_AT_HOMEVIEW == 1 )); then
@@ -2035,6 +2088,10 @@ patrol_camera() {
           own_event_since=0
           own_event_capped=0
           log "$cam_name" "info" "→ Slot $slot [HTTP $code]"
+          # Without a position target, acquisition is not possible.
+          if (( expected_pan < 0 && expected_tilt < 0 && expected_zoom < 0 )); then
+            _patrol_record_good_move "$slot" http
+          fi
         fi
         last_commanded_slot=$slot
         status_slot=$slot
@@ -2131,6 +2188,9 @@ patrol_camera() {
         local external_controlled=0
         is_externally_controlled "$cam_id" "$cam_name" "$settle_seconds" "$last_goto_ts" "$expected_pan" "$expected_tilt" "$expected_zoom" "$acquisition_state" "$acquisition_streak" "$goto_start"
         external_controlled=$?
+        if [[ "$acquisition_state" == acquiring && "$_LAST_ACQUISITION_STATE" == acquired ]]; then
+          _patrol_record_good_move "$last_commanded_slot" position
+        fi
         acquisition_state="$_LAST_ACQUISITION_STATE"
         acquisition_streak=$_LAST_ACQUISITION_STREAK
         if (( _LAST_AT_HOMEVIEW == 1 )); then

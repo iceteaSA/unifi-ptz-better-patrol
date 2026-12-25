@@ -30,3 +30,7 @@ assert_detected_without_failsafe() {
   assert_not_contains "$output" "Failed to fetch camera state — assuming active (fail-safe)"
   assert_not_contains "$output" "Invalid camera state response — assuming active (fail-safe)"
 }
+
+# Keep the last-good-move files of each test out of /run.
+export GOOD_MOVE_DIR="${BATS_TEST_TMPDIR:-/nonexistent}/last-good-move"
+[[ -z "${BATS_TEST_TMPDIR:-}" ]] || mkdir -p "$GOOD_MOVE_DIR"

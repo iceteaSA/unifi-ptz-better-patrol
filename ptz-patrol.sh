@@ -94,6 +94,8 @@ trap 'shutdown 0' SIGTERM SIGINT
 # all camera processes ended, so report a failure and let systemd start again.
 trap 'exit_rc=$?; shutdown "$(( exit_rc > 0 ? exit_rc : 1 ))"' EXIT
 
+_patrol_prepare_good_moves
+
 api_auth_until_ready
 
 auto_discover=$(cfg '.auto_discover // true')

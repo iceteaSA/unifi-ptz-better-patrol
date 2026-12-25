@@ -81,3 +81,26 @@ load supervisor_helper
   assert_contains "$(supervisor_trace)" 'child-login 4 ok'
   [ "$status" -eq 0 ]
 }
+
+@test "start creates the last-good-move directory and removes only old temp files" {
+  local dir="$BATS_TEST_TMPDIR/run/ptz-patrol/last-good-move"
+  umask 077
+  run supervisor_probe '{}' GOOD_MOVE_DIR="$dir" SUP_STOP_ON='main-sleep 600'
+  [ "$status" -eq 0 ]
+  [ "$(stat -c %a "$dir")" = 755 ]
+  [ "$(stat -c %a "${dir%/*}")" = 755 ]
+  printf 'kept\n' > "$dir/cam9"
+  printf 'part' > "$dir/.tmp-cam1"
+  run supervisor_probe '{}' GOOD_MOVE_DIR="$dir" SUP_STOP_ON='main-sleep 600'
+  [ "$status" -eq 0 ]
+  [ ! -e "$dir/.tmp-cam1" ]
+  [ "$(< "$dir/cam9")" = kept ]
+}
+
+@test "a last-good-move directory that cannot exist does not stop the service" {
+  : > "$BATS_TEST_TMPDIR/file"
+  run supervisor_probe '{}' GOOD_MOVE_DIR="$BATS_TEST_TMPDIR/file/dir" SUP_STOP_ON='goto 0'
+  [ "$status" -eq 0 ]
+  assert_contains "$output" 'Cannot create the last-good-move directory'
+  assert_contains "$output" 'patrol launched'
+}

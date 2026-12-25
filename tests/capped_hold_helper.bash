@@ -6,7 +6,7 @@ source "$BATS_TEST_DIRNAME/field_test_helper.bash"
 CAPPED_REASON=motion
 CAPPED_AT=""
 CAPPED_UNTIL=99999
-CAPPED_CURRENT=""
+CAPPED_CURRENT=none
 
 # Activity depends on the view: it is on only at the slot in CAPPED_AT.
 capped_state() {

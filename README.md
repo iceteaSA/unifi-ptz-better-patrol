@@ -716,6 +716,32 @@ Key operational signals:
 [2026-03-10 13:00:01] [INFO] [main] Shutdown complete
 ```
 
+### Last Good Move
+
+Patrol writes one file for each camera, so that a watch outside of the service can find a camera that does not move:
+
+```text
+/run/ptz-patrol/last-good-move/<camera_id>
+```
+
+The file has one line:
+
+```text
+1799128800 2027-01-05T06:00:00Z slot=4 confirmed=position camera=Front Door
+```
+
+| Field | Description |
+|-------|-------------|
+| First | Time of the move in seconds since 1970 |
+| Second | The same time in UTC |
+| `slot` | Preset slot of the move |
+| `confirmed` | `position`: two reads, one after the other, found the camera at the preset. `http`: Protect accepted the goto, but the preset has no position data. |
+| `camera` | Camera name. It is the last field and can contain spaces. |
+
+If the newest time is older than N minutes, there was no confirmed move in N minutes. Set N to more than the longest hold that you permit. Activity holds (`max_smart_wait`), manual control, and schedule pauses also stop the moves. Home visits do not change the file.
+
+Patrol replaces the file with a rename, so a reader does not see a partial line. Ignore names that start with a period. The recorder clears `/run` at each start, so a missing file means that there was no confirmed move after the start. If patrol cannot write the file, it continues and logs one warning in an hour.
+
 View logs with:
 ```bash
 journalctl -u ptz-patrol.service -f                        # Live monitoring
