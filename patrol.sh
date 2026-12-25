@@ -1531,6 +1531,9 @@ patrol_camera() {
   local idx=0
   # Fresh zero-cooldown events must not keep a path step in a repeat loop.
   local step_repeated=0
+  # Path index of the last normal goto. It differs from idx when the camera is
+  # not at the current step yet, for example at home between cycles.
+  local step_goto_idx=-1
   local last_goto_ts=0
   local expected_pan=-1
   local expected_tilt=-1
@@ -1786,7 +1789,7 @@ patrol_camera() {
 
     # --- Hold while tracking/motion is active ---
     local slot="${presets[$idx]}"
-    local waited=0
+    local waited=0 hold_capped=0
     local hold_reason motion_only_seconds=0 hold_had_tracking=0
     local smart_misses=0 smart_check_at=0 smart_now smart_start activity_hold_started_at=0 unknown_info=""
     local nadir_home_known=0 nadir_decided=0 nadir_sample_at=0 nadir_pan=0 nadir_tilt=0 nadir_zoom=0
@@ -1818,9 +1821,11 @@ patrol_camera() {
         log "$cam_name" "info" "Tracking/motion active — holding ($hold_reason)"
       elif [[ "$hold_reason" == motion ]] && (( motion_only_seconds >= max_wait )); then
         log "$cam_name" "warn" "Max wait (${max_wait}s) hit on motion only — advancing anyway"
+        hold_capped=1
         break
       elif [[ "$hold_reason" == tracking || "$hold_reason" == smart ]] && (( max_smart_wait > 0 && waited >= max_smart_wait )); then
         log "$cam_name" "warn" "Max smart wait (${max_smart_wait}s) hit while $hold_reason active — advancing anyway"
+        hold_capped=1
         break
       fi
       if (( waited > 0 && waited % 300 == 0 )); then
@@ -1929,7 +1934,14 @@ patrol_camera() {
     fi
     # Dynamic auto-tracking: tracking may have moved the camera, so reset
     # expected position and advance to next preset (don't snap back).
-    if [[ "$dyn_tracking" == "true" ]] && (( tracking_enabled == 1 && waited > 0 && cue_resume == 0 && cue_pending < 0 )); then
+    # A capped hold also advances, or continuous activity keeps one slot forever.
+    local hold_advances=0
+    if [[ "$dyn_tracking" == "true" ]] && (( tracking_enabled == 1 )); then
+      hold_advances=1
+    elif (( hold_capped && step_goto_idx == idx )); then
+      hold_advances=1
+    fi
+    if (( hold_advances && waited > 0 && cue_resume == 0 && cue_pending < 0 )); then
       expected_pan=-1; expected_tilt=-1; expected_zoom=-1
       acquisition_state="acquiring"
       acquisition_streak=0
@@ -1975,6 +1987,8 @@ patrol_camera() {
       goto_skipped=1
     else
       cue_no_goto=0
+      # Set this also for a rejected goto, so that a capped hold tries the next slot.
+      (( cue_in_progress )) || step_goto_idx=$idx
       api_post_with_retry "/cameras/$cam_id/ptz/goto/$slot" 2 3 >/dev/null || true
       code="$_LAST_HTTP_CODE"
     fi

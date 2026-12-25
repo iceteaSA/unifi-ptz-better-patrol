@@ -158,7 +158,7 @@ Edit `/data/ptz-patrol/config.json`:
 
 ### Per-Camera Overrides
 
-Activity holds check the camera at 5-second intervals. Smart detection and tracking do not use the motion-only cap. Set `max_smart_wait` to `0` to remove the smart hold cap.
+Activity holds check the camera at 5-second intervals. Smart detection and tracking do not use the motion-only cap. Set `max_smart_wait` to `0` to remove the smart hold cap. When a cap ends a hold, patrol goes to the next preset, also if dynamic auto-tracking is off.
 
 Patrol checks the camera's `smartDetectZone` events after 60 seconds if the Protect `isSmartDetected` flag causes the hold. The query starts at the earlier of two times: one hour before the check or two minutes before the hold started. An event counts if it has no end time or ended in the last 30 seconds. The minimum interval between checks is 60 seconds. Patrol does not make this request for short holds or ordinary polls.
 
