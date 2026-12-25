@@ -220,19 +220,16 @@ api_auth() {
   log "api" "info" "Authenticated"
 }
 
-# Retry auth up to N times with backoff (for cold start / NVR rebooting)
-api_auth_with_retry() {
-  local max_attempts=${1:-5}
-  local delay=${2:-10}
-  local attempt
-  for (( attempt = 1; attempt <= max_attempts; attempt++ )); do
-    api_auth && return 0
-    log "api" "warn" "Auth attempt $attempt/$max_attempts failed — retrying in ${delay}s"
+# Wait for a good login. There is no attempt limit: after a power cut, Protect
+# can start much later than this service.
+api_auth_until_ready() {
+  local attempt=0 delay=10
+  until api_auth; do
+    attempt=$(( attempt + 1 ))
+    log "api" "warn" "Auth attempt $attempt failed — retrying in ${delay}s"
     sleep "$delay"
-    delay=$(( delay * 2 > 60 ? 60 : delay * 2 ))
+    delay=$(( delay * 2 > 300 ? 300 : delay * 2 ))
   done
-  log "api" "error" "All $max_attempts auth attempts failed"
-  return 1
 }
 
 api_ensure_auth() {

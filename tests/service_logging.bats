@@ -21,3 +21,15 @@ load test_helper
   done < "$BATS_TEST_DIRNAME/../ptz-patrol.service"
   [ "$core" = 0 ]
 }
+
+@test "service restarts after every exit with a ten-second delay" {
+  local line restart="" delay=""
+  while IFS= read -r line; do
+    case "$line" in
+      Restart=*) restart=${line#*=} ;;
+      RestartSec=*) delay=${line#*=} ;;
+    esac
+  done < "$BATS_TEST_DIRNAME/../ptz-patrol.service"
+  [ "$restart" = always ]
+  [ "$delay" = 10 ]
+}

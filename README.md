@@ -528,7 +528,7 @@ The tag uses the camera name from Protect. Cameras with the same name add the la
 
 ```log
 [2026-03-10 12:00:00] [ERROR] [api] Auth failed
-[2026-03-10 12:00:10] [WARN] [api] Auth attempt 1/5 failed — retrying in 10s
+[2026-03-10 12:00:10] [WARN] [api] Auth attempt 1 failed — retrying in 10s
 [2026-03-10 12:00:20] [INFO] [api] Authenticated
 [2026-03-10 12:00:20] [DEBUG] [api] GET /cameras returned HTTP 200 (attempt 1/3)
 [2026-03-10 12:00:20] [INFO] [Driveway #abc123] Patrol: presets=[0 4 2] dwell=30s settle=10s poll=5s hold=15s max_wait=300s max_smart_wait=1800s manual_hold=120s preset_dwell=4:45,2:15
@@ -621,7 +621,8 @@ The patrol hold checks these signals in priority order:
 - **Exponential backoff**: After 3+ consecutive failures, backs off 10s->20s->40s->...->120s
 - **Per-camera restart**: If a patrol loop crashes, it restarts after 10 seconds
 - **No-preset backoff**: Cameras with fewer than 2 presets re-check every 5 minutes instead of spamming retries
-- **Auth retry on startup**: Retries up to 5 times with backoff (NVR may still be booting)
+- **Startup retry**: The login and the camera discovery have no attempt limit. Each delay starts at 10 seconds and doubles to a maximum of 300 seconds. After a power cut, patrol waits until Protect and the cameras are ready.
+- **Service restart**: The service exits with status 0 only for a requested stop. systemd starts it again 10 seconds after each other exit.
 - **Camera disconnect handling**: Treats disconnected cameras as "active" (fail-safe hold)
 - **Process isolation**: Each camera has its own cookie jar and auth token (no shared state)
 

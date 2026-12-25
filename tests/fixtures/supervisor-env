@@ -1,0 +1,95 @@
+#!/usr/bin/env bash
+# Loaded through BASH_ENV by the real ptz-patrol.sh. Only main-process sleeps
+# move the shared clock, so the camera subshell cannot change the timeline.
+# SUP_LOGIN_FAILS and SUP_CHILD_LOGIN_FAILS are space-separated login numbers.
+
+printf() {
+  if [[ "${1:-}" == -v && "${3:-}" == '%(%s)T' ]]; then
+    builtin printf -v "$2" '%s' "$(< "$SUP_DIR/now")"
+  else
+    # shellcheck disable=SC2059 # Preserve the caller's format in this time stub.
+    builtin printf "$@"
+  fi
+}
+
+date() {
+  if [[ "${1:-}" == +%s ]]; then builtin printf '%s\n' "$(< "$SUP_DIR/now")"; else command date "$@"; fi
+}
+
+sup_count() {
+  builtin printf 'x' >> "$SUP_DIR/count-$1"
+  local seen
+  seen=$(< "$SUP_DIR/count-$1")
+  SUP_COUNT=${#seen}
+}
+
+sup_stop() { kill -"${1:-TERM}" "$$"; }
+
+sleep() {
+  if (( BASHPID != $$ )); then
+    if [[ "${SUP_CHILD_DIES:-0}" == 1 ]]; then kill -KILL "$BASHPID"; fi
+    command sleep 0.02
+    return 0
+  fi
+  local now
+  now=$(< "$SUP_DIR/now")
+  builtin printf 'main-sleep %s at %s\n' "$1" "$now" >> "$SUP_DIR/trace"
+  builtin printf '%s\n' "$(( now + $1 ))" > "$SUP_DIR/now"
+  command sleep 0.05
+  sup_count sleep
+  if [[ -n "${SUP_STOP_ON:-}" && "$(< "$SUP_DIR/trace")" == *"$SUP_STOP_ON"* ]]; then sup_stop; fi
+  if (( SUP_COUNT > ${SUP_SLEEP_LIMIT:-40} )); then
+    builtin printf 'limit\n' >> "$SUP_DIR/trace"
+    sup_stop KILL
+  fi
+}
+
+curl() {
+  local url="" out="" headers="" cookie="" write_code=0 code=200 body='{}' who
+  while (( $# )); do
+    case "$1" in
+      -o) out=$2; shift ;;
+      -D) headers=$2; shift ;;
+      -c) cookie=${2%.new}; shift ;;
+      -w) write_code=1; shift ;;
+      -X|-H|-b|-d|--header|--connect-timeout|--max-time|--data-binary) shift ;;
+      https://*) url=$1 ;;
+    esac
+    shift
+  done
+  case "$url" in
+    */api/auth/login)
+      [[ -s "$SUP_DIR/main-cookie" ]] || builtin printf '%s' "$cookie" > "$SUP_DIR/main-cookie"
+      who=child
+      [[ "$cookie" != "$(< "$SUP_DIR/main-cookie")" ]] || who=main
+      sup_count "$who-login"
+      local fails=${SUP_LOGIN_FAILS:-}
+      [[ "$who" == main ]] || fails=${SUP_CHILD_LOGIN_FAILS:-}
+      if [[ " $fails " == *" $SUP_COUNT "* ]]; then
+        code=503 body=""
+        builtin printf '%s-login %s failed\n' "$who" "$SUP_COUNT" >> "$SUP_DIR/trace"
+      else
+        body='{"deviceToken":"t"}'
+        builtin printf '%s-login %s ok\n' "$who" "$SUP_COUNT" >> "$SUP_DIR/trace"
+      fi
+      ;;
+    */api/cameras)
+      sup_count cameras
+      local state=CONNECTED
+      (( SUP_COUNT > ${SUP_CAMERAS_LATE:-0} )) || state=DISCONNECTED
+      builtin printf 'cameras %s %s\n' "$SUP_COUNT" "$state" >> "$SUP_DIR/trace"
+      body="[{\"id\":\"cam1\",\"name\":\"Cam\",\"state\":\"$state\",\"featureFlags\":{\"isPtz\":true}}]"
+      ;;
+    */ptz/preset) body='[{"slot":0,"ptz":{"pan":1,"tilt":1,"zoom":0}},{"slot":1,"ptz":{"pan":1,"tilt":1,"zoom":0}}]' ;;
+    */ptz/position) body='{"steps":{"pan":1,"tilt":1,"zoom":0}}' ;;
+    */goto/*) builtin printf 'goto %s\n' "${url##*/}" >> "$SUP_DIR/trace" ;;
+    */api/cameras/cam1) body='{"id":"cam1","name":"Cam","state":"CONNECTED"}' ;;
+  esac
+  [[ -z "$headers" ]] || builtin printf 'HTTP/1.1 %s X\r\nx-csrf-token: c\r\n' "$code" > "$headers"
+  if [[ -z "$out" ]]; then
+    builtin printf '%s' "$body"
+  elif [[ "$out" != /dev/null ]]; then
+    builtin printf '%s' "$body" > "$out"
+  fi
+  (( write_code == 0 )) || builtin printf '%s' "$code"
+}
