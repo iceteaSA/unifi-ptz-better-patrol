@@ -105,6 +105,42 @@ setup() { auth_prepare; }
   [[ "$output" == *'__session-kept'* ]]
 }
 
+@test "an endpoint that always answers 403 causes at most 2 logins in 10 minutes" {
+  run backoff_denied_probe 1600 /cameras/cam1/ptz/position
+  [ "$status" -eq 0 ]
+  [[ "$output" == *'__denied logins=2 '* ]]
+  [[ "$output" == *'Auth error on GET /cameras/cam1/ptz/position (HTTP 403) — last login was good'* ]]
+  local rest=$output warnings=0
+  while [[ "$rest" == *'last login was good'* ]]; do
+    rest=${rest#*last login was good}
+    warnings=$(( warnings + 1 ))
+  done
+  (( warnings >= 8 && warnings <= 10 ))
+}
+
+@test "several denied endpoints share the login limit" {
+  run backoff_denied_probe 4600 /cameras/cam1 /cameras/cam1/ptz/position /cameras/cam1/ptz/goto/0 /cameras/cam1/ptz/goto/1 /cameras/cam1/ptz/goto/2
+  [ "$status" -eq 0 ]
+  local logins=${output##*__denied logins=}
+  logins=${logins%% *}
+  # One login for each endpoint, then one in 10 minutes. No retry would also be a fault.
+  (( logins >= 5 && logins <= 10 ))
+}
+
+@test "a lost session logs in at once although a different endpoint is denied" {
+  run backoff_session_lost_probe
+  [ "$status" -eq 0 ]
+  [[ "$output" == *'__denied logins=2 '* ]]
+  [[ "$output" == *'__lost logins=3'* ]]
+}
+
+@test "an endpoint that a login corrects keeps the 60-second limit" {
+  run backoff_corrected_probe
+  [ "$status" -eq 0 ]
+  [[ "$output" != *'__failed'* ]]
+  [[ "$output" == *'__corrected logins=3'* ]]
+}
+
 @test "the cookie check accepts curl jar lines and rejects comments" {
   local jar="$BATS_TEST_TMPDIR/jar"
   printf '# Netscape HTTP Cookie File\n\n#HttpOnly_127.0.0.1\tFALSE\t/\tTRUE\t0\tTOKEN\tsample\n' > "$jar"

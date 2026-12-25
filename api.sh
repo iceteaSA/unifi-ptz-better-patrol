@@ -20,6 +20,7 @@ _AUTH_NEXT=0
 _AUTH_DELAY=0
 _AUTH_GOOD_AT=0
 _AUTH_LOG_AT=0
+_AUTH_DENIED=""
 _AUTH_UNSAVED=0
 _LAST_HTTP_CODE=0
 _LAST_CURL_RC=0
@@ -49,7 +50,7 @@ api_init() {
   _COOKIE_TEMP=""; _HEADERS_TEMP=""; _AUTH_HEADERS_TEMP=""; _BODY_TEMP=""
   # A camera process must not use the login state of the main process.
   _API_OWNER_PID=$BASHPID
-  _AUTH_NEXT=0; _AUTH_DELAY=0; _AUTH_GOOD_AT=0; _AUTH_LOG_AT=0; _AUTH_UNSAVED=0
+  _AUTH_NEXT=0; _AUTH_DELAY=0; _AUTH_GOOD_AT=0; _AUTH_LOG_AT=0; _AUTH_DENIED=""; _AUTH_UNSAVED=0
   trap 'api_cleanup' EXIT
   _COOKIE_TEMP=$(mktemp /tmp/ptz-patrol-cookie-XXXXXX) || return 1
   _HEADERS_TEMP=$(mktemp /tmp/ptz-patrol-headers-XXXXXX) || return 1
@@ -194,11 +195,11 @@ log() {
 # login request. The file shares the state with command substitutions. The memory
 # copy is the only valid one after a write failure.
 _api_auth_read_state() {
-  local now next="" delay="" good="" logged=""
+  local now next="" delay="" good="" logged="" denied=""
   if (( _AUTH_UNSAVED == 0 )) && [[ -f "$_COOKIE_TEMP.wait" && -s "$_COOKIE_TEMP.wait" ]]; then
-    read -r next delay good logged < "$_COOKIE_TEMP.wait" || true
+    read -r next delay good logged denied < "$_COOKIE_TEMP.wait" || true
     if [[ "$next" =~ ^[0-9]+$ && "$delay" =~ ^[0-9]+$ && "$good" =~ ^[0-9]+$ && "$logged" =~ ^[0-9]+$ ]]; then
-      _AUTH_NEXT=$next; _AUTH_DELAY=$delay; _AUTH_GOOD_AT=$good; _AUTH_LOG_AT=$logged
+      _AUTH_NEXT=$next; _AUTH_DELAY=$delay; _AUTH_GOOD_AT=$good; _AUTH_LOG_AT=$logged; _AUTH_DENIED=$denied
     fi
   fi
   _AUTH_WAIT=0
@@ -209,7 +210,7 @@ _api_auth_read_state() {
 
 # Returns 1 if only this process has the state.
 _api_auth_store_state() {
-  if ( umask 077; printf '%s %s %s %s\n' "$_AUTH_NEXT" "$_AUTH_DELAY" "$_AUTH_GOOD_AT" "$_AUTH_LOG_AT" > "$_COOKIE_TEMP.wait" ) 2>/dev/null; then
+  if ( umask 077; printf '%s %s %s %s %s\n' "$_AUTH_NEXT" "$_AUTH_DELAY" "$_AUTH_GOOD_AT" "$_AUTH_LOG_AT" "$_AUTH_DENIED" > "$_COOKIE_TEMP.wait" ) 2>/dev/null; then
     _AUTH_UNSAVED=0
     return 0
   fi
@@ -318,6 +319,60 @@ _api_login() {
   _TOKEN=$token; _CSRF_TOKEN=$csrf_token
 }
 
+# Set _AUTH_KEY to the endpoint of a request, without the query and preset slot.
+_api_auth_key() {
+  _AUTH_KEY=${1%%\?*}
+  if [[ "$_AUTH_KEY" == */ptz/goto/* ]]; then _AUTH_KEY=${_AUTH_KEY%/*}; fi
+}
+
+# Log in again after HTTP 401 or 403, if a new session can help. Returns 1 if
+# there is no new session.
+# Arguments: method url http_code
+# A login that does not correct an endpoint shows that the session is not the
+# cause. That endpoint then waits 600 seconds. Other endpoints wait 60 seconds,
+# so a session that ends is replaced soon.
+_api_reauth() {
+  local method=$1 url=$2 code=$3 now interval=60 reason
+  _api_auth_key "$url"
+  _api_auth_read_state
+  printf -v now '%(%s)T' -1
+  [[ " $_AUTH_DENIED " != *" $_AUTH_KEY "* ]] || interval=600
+  if (( _AUTH_WAIT > 0 )); then
+    reason="last login failed, next login in ${_AUTH_WAIT}s"
+  elif (( now >= _AUTH_GOOD_AT && now - _AUTH_GOOD_AT < interval )); then
+    reason="last login was good $(( now - _AUTH_GOOD_AT ))s ago, no new login"
+  else
+    log "api" "warn" "Auth error on $method $url (HTTP $code) — re-authenticating"
+    if [[ " $_AUTH_DENIED " != *" $_AUTH_KEY "* ]]; then
+      _AUTH_DENIED+="${_AUTH_DENIED:+ }$_AUTH_KEY"
+      _api_auth_store_state || true
+    fi
+    api_auth
+    return
+  fi
+  if (( now - _AUTH_LOG_AT >= 60 || now < _AUTH_LOG_AT )); then
+    _AUTH_LOG_AT=$now
+    # Callers discard or capture stdout. The journal also gets stderr.
+    if _api_auth_store_state || [[ "$BASHPID" == "$_API_OWNER_PID" ]]; then
+      log "api" "warn" "Auth error on $method $url (HTTP $code) — $reason" >&2
+    fi
+  fi
+  return 1
+}
+
+# A good reply shows that the last login corrected this endpoint.
+_api_auth_accepted() {
+  _api_auth_read_state
+  [[ -n "$_AUTH_DENIED" ]] || return 0
+  _api_auth_key "$1"
+  [[ " $_AUTH_DENIED " == *" $_AUTH_KEY "* ]] || return 0
+  local denied=" $_AUTH_DENIED "
+  denied=${denied/" $_AUTH_KEY "/ }
+  denied=${denied# }
+  _AUTH_DENIED=${denied% }
+  _api_auth_store_state || true
+}
+
 # Wait for a good login. There is no attempt limit: after a power cut, Protect
 # can start much later than this service.
 api_auth_until_ready() {
@@ -399,14 +454,14 @@ api_get_with_retry() {
         # Validate we got valid JSON
         if printf '%s' "$_LAST_BODY" | jq -e '.' >/dev/null 2>&1; then
           _CONSECUTIVE_FAILURES=0
+          _api_auth_accepted "$url"
           printf '%s' "$_LAST_BODY"
           return 0
         fi
         log "api" "warn" "GET $url returned 200 but invalid JSON (attempt $attempt/$max_retries)"
         ;;
       401|403)
-        log "api" "warn" "Auth error on GET $url (HTTP $_LAST_HTTP_CODE) — re-authenticating"
-        api_auth
+        _api_reauth GET "$url" "$_LAST_HTTP_CODE" || break
         ;;
       *)
         log "api" "debug" "GET $url returned HTTP $_LAST_HTTP_CODE curl rc=$_LAST_CURL_RC (attempt $attempt/$max_retries)"
@@ -433,12 +488,12 @@ api_post_with_retry() {
     case "$code" in
       200|204)
         _CONSECUTIVE_FAILURES=0
+        _api_auth_accepted "$url"
         echo "$code"
         return 0
         ;;
       401|403)
-        log "api" "warn" "Auth error on POST $url (HTTP $code) — re-authenticating"
-        api_auth
+        _api_reauth POST "$url" "$code" || break
         ;;
       *)
         log "api" "debug" "POST $url returned HTTP $code (attempt $attempt/$max_retries)"
