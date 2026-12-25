@@ -137,7 +137,7 @@ Edit `/data/ptz-patrol/config.json`:
 | `username` | `api-user` | Local admin username |
 | `password` | `changeme` | Local admin password |
 | `reauth_seconds` | `3600` | Token refresh interval (seconds) |
-| `auto_discover` | `true` | Auto-discover PTZ cameras on startup |
+| `auto_discover` | `true` | Auto-discover PTZ cameras on startup. Patrol needs `true`. With `false`, the service does not patrol. |
 | `rediscovery_interval_seconds` | `600` | Re-discover cameras periodically (seconds); `0` to disable |
 | `log_level` | `info` | Log verbosity: `error`, `warn`, `info`, `debug` |
 | `status_webhook_url` | `""` | Optional HTTP or HTTPS URL for status posts. The URL is a secret. |
@@ -617,15 +617,17 @@ The patrol hold checks these signals in priority order:
 
 ### Error Resilience
 
-- **API retry**: All HTTP calls retry up to 3 times with re-auth on 401/403
+- **API retry**: HTTP calls retry up to 3 times. A 401 or 403 reply causes a new login, with a limit
+- **Login limit**: If the last good login is less than 60 seconds old, a 401 or 403 reply causes no new login. If a new login does not correct an endpoint, the next login for that endpoint is after 600 seconds. Patrol logs this at most once a minute
 - **Exponential backoff**: After 3+ consecutive failures, backs off 10s->20s->40s->...->120s
 - **Per-camera restart**: If a patrol loop crashes, it restarts after 10 seconds
 - **No-preset backoff**: Cameras with fewer than 2 presets re-check every 5 minutes instead of spamming retries
 - **Login delay**: After a failed login, patrol sends no login request for 10 seconds. The delay doubles after each failure to a maximum of 300 seconds. A good login resets it. Each camera process has its own delay
 - **Session renewal**: If a login fails, patrol continues to use the old session until a new login works
-- **Preset list**: Patrol reads the positions again each hour, and each minute while it has none. If a goto does not reach its target, patrol also reads them one time in an hour. A preset that you save at a new view then needs no restart. A new preset needs a restart
+- **Preset list**: Patrol reads the positions again each hour, and each minute while it has none. If a goto does not reach its target, patrol also reads them one time in an hour. If a reply has no usable position for a preset, patrol keeps the old position. A preset that you save at a new view then needs no restart. A new preset needs a restart
 - **Startup retry**: The login and the camera discovery have no attempt limit. Each delay starts at 10 seconds and doubles to a maximum of 300 seconds. After a power cut, patrol waits until Protect and the cameras are ready.
 - **Service restart**: The service exits with status 0 only for a requested stop. systemd starts it again 10 seconds after each other exit.
+- **Configuration errors**: The service checks `config.json` before the first login. If it cannot patrol with the values, it logs the cause and waits 300 seconds before it exits. If all cameras are off and `rediscovery_interval_seconds` is `0`, the service stays idle until the next restart
 - **Camera disconnect handling**: Treats disconnected cameras as "active" (fail-safe hold)
 - **Process isolation**: Each camera has its own cookie jar and auth token (no shared state)
 

@@ -415,23 +415,33 @@ _patrol_refresh_presets() {
   log "$cam_name" "info" "Preset list changed in Protect — using the new positions"
 }
 
+# Use the cached position of the last goto, if it is not the current target.
+# Reads/writes the caller-scope variables of _patrol_refresh_missed_target.
+# Returns 0 only if the target changed.
+_patrol_adopt_cached_target() {
+  local new_pan new_tilt new_zoom
+  IFS=$'\t' read -r new_pan new_tilt new_zoom <<< "$(get_preset_ptz "$preset_positions" "$last_commanded_slot")"
+  if [[ "$new_pan/$new_tilt/$new_zoom" == "$expected_pan/$expected_tilt/$expected_zoom" ]]; then
+    return 1
+  fi
+  expected_pan=$new_pan; expected_tilt=$new_tilt; expected_zoom=$new_zoom
+}
+
 # A missed target can mean that a person saved the preset at a different view.
 # Permit one such read in an hour, because most missed gotos have other causes.
 # Also reads/writes these caller-scope variables directly:
 #   last_commanded_slot expected_pan expected_tilt expected_zoom preset_extra_at
 # Returns 0 only if the target of the last goto changed.
 _patrol_refresh_missed_target() {
-  local now new_pan new_tilt new_zoom
+  local now
   (( last_commanded_slot >= 0 )) || return 1
+  # The hourly read can occur between a goto and its first position check.
+  if _patrol_adopt_cached_target; then return 0; fi
   printf -v now '%(%s)T' -1
   (( now - preset_extra_at >= 3600 )) || return 1
   preset_extra_at=$now
   _patrol_refresh_presets || return 1
-  IFS=$'\t' read -r new_pan new_tilt new_zoom <<< "$(get_preset_ptz "$preset_positions" "$last_commanded_slot")"
-  if [[ "$new_pan/$new_tilt/$new_zoom" == "$expected_pan/$expected_tilt/$expected_zoom" ]]; then
-    return 1
-  fi
-  expected_pan=$new_pan; expected_tilt=$new_tilt; expected_zoom=$new_zoom
+  _patrol_adopt_cached_target
 }
 
 # ---------------------------------------------------------------------------

@@ -99,3 +99,16 @@ load preset_refresh_helper
     [ ! -e "$GOOD_MOVE_DIR/cam-1" ]
   done
 }
+
+@test "a missed goto uses positions from a fresh hourly read without a retry" {
+  # The goto to slot 4 is at 4576. The camera is unreadable until the hourly read.
+  REFRESH_UNREADABLE=1 REFRESH_UNREADABLE_FROM=4576 REFRESH_UNREADABLE_TO=4605
+  REFRESH_MOVED_AT=4570
+  run refresh_probe 4700
+  assert_contains "$output" '__end gotos='
+  assert_contains "$output" '__goto=4 now=4576'
+  assert_contains "$output" 'Preset list changed in Protect — using the new positions'
+  [[ "$output" == *'__reads=1000 4603' ]]
+  assert_not_contains "$output" 'Re-issued goto'
+  assert_not_contains "$output" 'External control detected'
+}
