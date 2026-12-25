@@ -33,8 +33,6 @@ _patrol_utc_time() {
 # caller. Always returns 0: a write failure must not change the patrol.
 _patrol_record_good_move() {
   local slot=$1 confirmed=$2 now utc name temp
-  # A HomeView baseline can also become acquired, but it is not a commanded slot.
-  (( slot >= 0 )) || return 0
   printf -v now '%(%s)T' -1
   _patrol_utc_time utc "$now"
   name=${cam_name//[[:cntrl:]]/ }
