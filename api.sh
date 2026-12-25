@@ -14,8 +14,13 @@ _BODY_TEMP=""
 _TOKEN=""
 _CSRF_TOKEN=""
 _LAST_AUTH=0
+_API_OWNER_PID=""
 _AUTH_WAIT=0
+_AUTH_NEXT=0
 _AUTH_DELAY=0
+_AUTH_GOOD_AT=0
+_AUTH_LOG_AT=0
+_AUTH_UNSAVED=0
 _LAST_HTTP_CODE=0
 _LAST_CURL_RC=0
 _LAST_BODY=""
@@ -42,6 +47,9 @@ api_init() {
   fi
   # A child must not remove inherited parent files if it cannot initialize.
   _COOKIE_TEMP=""; _HEADERS_TEMP=""; _AUTH_HEADERS_TEMP=""; _BODY_TEMP=""
+  # A camera process must not use the login state of the main process.
+  _API_OWNER_PID=$BASHPID
+  _AUTH_NEXT=0; _AUTH_DELAY=0; _AUTH_GOOD_AT=0; _AUTH_LOG_AT=0; _AUTH_UNSAVED=0
   trap 'api_cleanup' EXIT
   _COOKIE_TEMP=$(mktemp /tmp/ptz-patrol-cookie-XXXXXX) || return 1
   _HEADERS_TEMP=$(mktemp /tmp/ptz-patrol-headers-XXXXXX) || return 1
@@ -182,39 +190,62 @@ log() {
 # Auth
 # ---------------------------------------------------------------------------
 
-# Sets _AUTH_WAIT to the seconds before the next permitted login request, and
-# _AUTH_DELAY to the delay after the last failed login. Both are 0 if there is none.
-# The file keeps this state for logins that run in command substitutions.
-_api_auth_read_wait() {
-  local now next="" delay=""
-  _AUTH_WAIT=0; _AUTH_DELAY=0
-  [[ -s "$_COOKIE_TEMP.wait" ]] || return 0
-  read -r next delay < "$_COOKIE_TEMP.wait" || true
-  [[ "$next" =~ ^[0-9]+$ && "$delay" =~ ^[0-9]+$ ]] || return 0
-  _AUTH_DELAY=$delay
+# Load the login state and set _AUTH_WAIT to the seconds before the next permitted
+# login request. The file shares the state with command substitutions. The memory
+# copy is the only valid one after a write failure.
+_api_auth_read_state() {
+  local now next="" delay="" good="" logged=""
+  if (( _AUTH_UNSAVED == 0 )) && [[ -f "$_COOKIE_TEMP.wait" && -s "$_COOKIE_TEMP.wait" ]]; then
+    read -r next delay good logged < "$_COOKIE_TEMP.wait" || true
+    if [[ "$next" =~ ^[0-9]+$ && "$delay" =~ ^[0-9]+$ && "$good" =~ ^[0-9]+$ && "$logged" =~ ^[0-9]+$ ]]; then
+      _AUTH_NEXT=$next; _AUTH_DELAY=$delay; _AUTH_GOOD_AT=$good; _AUTH_LOG_AT=$logged
+    fi
+  fi
+  _AUTH_WAIT=0
   printf -v now '%(%s)T' -1
   # A remainder longer than the delay means that the clock stepped back.
-  if (( next > now && next - now <= delay )); then _AUTH_WAIT=$(( next - now )); fi
+  if (( _AUTH_NEXT > now && _AUTH_NEXT - now <= _AUTH_DELAY )); then _AUTH_WAIT=$(( _AUTH_NEXT - now )); fi
+}
+
+# Returns 1 if only this process has the state.
+_api_auth_store_state() {
+  if ( umask 077; printf '%s %s %s %s\n' "$_AUTH_NEXT" "$_AUTH_DELAY" "$_AUTH_GOOD_AT" "$_AUTH_LOG_AT" > "$_COOKIE_TEMP.wait" ) 2>/dev/null; then
+    _AUTH_UNSAVED=0
+    return 0
+  fi
+  _AUTH_UNSAVED=1
+  return 1
 }
 
 # Log in, or return 1 without a request while the delay after a failure runs.
 # Repeated logins can keep a rate limit active, and an activity hold has no
 # other backoff.
 api_auth() {
-  _api_auth_read_wait
+  _api_auth_read_state
   if (( _AUTH_WAIT > 0 )); then
     log "api" "debug" "Login delayed after a failure — next attempt in ${_AUTH_WAIT}s"
     return 1
   fi
-  if ! _api_login; then
-    _LAST_AUTH=0
-    local now delay=$(( _AUTH_DELAY > 0 ? _AUTH_DELAY * 2 : 10 ))
-    (( delay <= 300 )) || delay=300
-    printf -v now '%(%s)T' -1
-    ( umask 077; printf '%s %s\n' "$(( now + delay ))" "$delay" > "$_COOKIE_TEMP.wait" ) || true
+  local now delay=$(( _AUTH_DELAY > 0 ? _AUTH_DELAY * 2 : 10 ))
+  (( delay <= 300 )) || delay=300
+  printf -v now '%(%s)T' -1
+  # Store the delay before the request, so that a full disk cannot remove the limit.
+  _AUTH_DELAY=$delay; _AUTH_NEXT=$(( now + delay ))
+  if ! _api_auth_store_state && [[ "$BASHPID" != "$_API_OWNER_PID" ]]; then
+    # A command substitution loses its memory copy, so it must not log in.
+    log "api" "debug" "Login not sent — cannot store the login delay"
     return 1
   fi
-  [[ ! -s "$_COOKIE_TEMP.wait" ]] || : > "$_COOKIE_TEMP.wait" || true
+  if ! _api_login; then
+    _LAST_AUTH=0
+    printf -v now '%(%s)T' -1
+    _AUTH_NEXT=$(( now + delay ))
+    _api_auth_store_state || true
+    return 1
+  fi
+  printf -v now '%(%s)T' -1
+  _AUTH_NEXT=0; _AUTH_DELAY=0; _AUTH_GOOD_AT=$now
+  _api_auth_store_state || true
   _LAST_AUTH=$(date +%s)
   _CONSECUTIVE_FAILURES=0
   log "api" "info" "Authenticated"
@@ -270,7 +301,7 @@ api_auth_until_ready() {
   until api_auth; do
     attempt=$(( attempt + 1 ))
     # Sleep for the login delay itself, so that the next attempt sends a request.
-    _api_auth_read_wait
+    _api_auth_read_state
     delay=$(( _AUTH_WAIT > 0 ? _AUTH_WAIT : 10 ))
     log "api" "warn" "Auth attempt $attempt failed — retrying in ${delay}s"
     sleep "$delay"

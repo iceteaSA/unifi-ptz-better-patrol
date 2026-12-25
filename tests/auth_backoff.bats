@@ -69,3 +69,14 @@ setup() { auth_prepare; }
   # One login is the good one before the hold. Zero retries would also be a fault.
   (( logins >= 10 && logins <= 21 ))
 }
+
+@test "a delay that cannot be stored still blocks repeated logins" {
+  run backoff_unwritable_probe
+  [ "$status" -eq 0 ]
+  [[ "$output" == *'__subshell logins=1'* ]]
+  [[ "$output" == *'__same_second logins=2'* ]]
+  [[ "$output" == *'__subshell_due logins=2'* ]]
+  [[ "$output" == *'__due logins=3'* ]]
+  [[ "$output" == *'__doubled logins=3'* ]]
+  [[ "$output" == *'__recovered logins=4 stored=yes'* ]]
+}
