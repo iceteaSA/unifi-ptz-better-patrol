@@ -104,6 +104,8 @@ camera, and a missing, `null` or `true` value patrols it.
 
 `capped_hold.bats` checks the next slot after a capped hold without dynamic auto-tracking. `tracking_retry.bats` checks the time between auto-tracking enable attempts.
 
+`preset_refresh.bats` checks the times of the preset reads, a moved preset, and a failed read that must not remove the old positions.
+
 `good_move.bats` checks the last-good-move line, its UTC time, the rename, and patrol with a read-only directory. `test_helper.bash` sets `GOOD_MOVE_DIR` to the temp directory of each test.
 
 `homeview_test_helper.bash` supplies HomeView responses and counts home and position reads.

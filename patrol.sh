@@ -390,6 +390,44 @@ _patrol_reissue_failed_goto() {
 }
 
 # ---------------------------------------------------------------------------
+# Preset list
+# ---------------------------------------------------------------------------
+
+# Read the preset list again. Reads/writes these caller-scope variables directly:
+#   cam_id cam_name preset_positions preset_read_at
+# Returns 0 only if the list changed. A failed read also gives an empty list, so
+# an empty list never replaces the current one.
+_patrol_refresh_presets() {
+  local fresh
+  printf -v preset_read_at '%(%s)T' -1
+  fresh=$(api_get_preset_positions "$cam_id")
+  if [[ "$fresh" != \[* || "$fresh" == '[]' || "$fresh" == "$preset_positions" ]]; then
+    return 1
+  fi
+  preset_positions=$fresh
+  log "$cam_name" "info" "Preset list changed in Protect — using the new positions"
+}
+
+# A missed target can mean that a person saved the preset at a different view.
+# Permit one such read in an hour, because most missed gotos have other causes.
+# Also reads/writes these caller-scope variables directly:
+#   last_commanded_slot expected_pan expected_tilt expected_zoom preset_extra_at
+# Returns 0 only if the target of the last goto changed.
+_patrol_refresh_missed_target() {
+  local now new_pan new_tilt new_zoom
+  (( last_commanded_slot >= 0 )) || return 1
+  printf -v now '%(%s)T' -1
+  (( now - preset_extra_at >= 3600 )) || return 1
+  preset_extra_at=$now
+  _patrol_refresh_presets || return 1
+  IFS=$'\t' read -r new_pan new_tilt new_zoom <<< "$(get_preset_ptz "$preset_positions" "$last_commanded_slot")"
+  if [[ "$new_pan/$new_tilt/$new_zoom" == "$expected_pan/$expected_tilt/$expected_zoom" ]]; then
+    return 1
+  fi
+  expected_pan=$new_pan; expected_tilt=$new_tilt; expected_zoom=$new_zoom
+}
+
+# ---------------------------------------------------------------------------
 # Schedule
 # ---------------------------------------------------------------------------
 
@@ -1533,7 +1571,8 @@ patrol_camera() {
 
   # Cache preset positions (pan/tilt/zoom in motor steps) for drift detection.
   # This JSON array is used by get_preset_ptz() to look up expected positions.
-  local preset_positions
+  local preset_positions preset_read_at preset_extra_at=-3600
+  printf -v preset_read_at '%(%s)T' -1
   preset_positions=$(api_get_preset_positions "$cam_id")
 
   local -a cue_camera_ids=() cue_slots=() cue_types=() cue_holds=() cue_cooldowns=() cue_names=() cue_until=() cue_zones=()
@@ -1686,6 +1725,13 @@ patrol_camera() {
       fi
     fi
 
+    # Without positions, patrol cannot find a missed goto or manual control.
+    local preset_max_age=3600
+    [[ "$preset_positions" != '[]' ]] || preset_max_age=60
+    if (( now - preset_read_at >= preset_max_age || now < preset_read_at )); then
+      _patrol_refresh_presets || true
+    fi
+
     # --- Check for external control (manual PTZ use) ---
     local hold_returned=0
     if (( now < external_control_until )); then
@@ -1794,6 +1840,11 @@ patrol_camera() {
         expected_pan=-1; expected_tilt=-1; expected_zoom=-1
         acquisition_state="none"
         acquisition_streak=0
+      fi
+      if [[ "$acquisition_state" == acquiring ]] && (( external_controlled == 0 || _LAST_GOTO_FAILED == 1 )) && _patrol_refresh_missed_target; then
+        # The result used the old target. The next poll compares the new one.
+        external_controlled=1
+        _LAST_GOTO_FAILED=0
       fi
       if (( external_controlled == 0 )); then
         if (( top_drift_streak > 0 && _LAST_DRIFT_MAGNITUDE * 4 >= top_previous_drift * 3 )); then
@@ -2197,6 +2248,10 @@ patrol_camera() {
           expected_pan=-1; expected_tilt=-1; expected_zoom=-1
           acquisition_state="none"
           acquisition_streak=0
+        fi
+        if [[ "$acquisition_state" == acquiring ]] && (( external_controlled == 0 || _LAST_GOTO_FAILED == 1 )) && _patrol_refresh_missed_target; then
+          external_controlled=1
+          _LAST_GOTO_FAILED=0
         fi
         if (( external_controlled == 0 )); then
           if (( dwell_drift_streak > 0 && _LAST_DRIFT_MAGNITUDE * 4 >= dwell_previous_drift * 3 )); then
