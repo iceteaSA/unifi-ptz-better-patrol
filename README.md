@@ -389,7 +389,7 @@ Set `auto_tracking_with_zoom` to `true` or `false` to change the camera setting 
 
 When enabled, the script will:
 1. Disable any existing auto-tracking on the camera at startup (clean slate)
-2. Enable auto-tracking once before the patrol loop begins — camera is always ready to track
+2. Enable auto-tracking once before the patrol loop begins — camera is always ready to track. If the request fails, patrol tries again at most once in 60 seconds
 3. If the camera tracks a target, patrol holds until detection clears, then advances to the **next** preset (not back to the one the camera tracked away from)
 4. PTZ drift detection is suppressed while tracking is enabled (camera movement from tracking is not external control)
 5. Disable auto-tracking on schedule pause (re-enable on resume) and shutdown

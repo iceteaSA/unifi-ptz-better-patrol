@@ -1550,15 +1550,16 @@ patrol_camera() {
   local hold_home_pan=-1 hold_home_tilt=-1 hold_home_zoom=-1 hold_home_streak=0
   local -a hold_previous_position=()
   local schedule_paused=0
-  local tracking_enabled=0
+  local tracking_enabled=0 tracking_attempt_at=0
   local unknown_hold_seconds=0
   local top_drift_attempts=0 top_drift_streak=0 top_previous_drift=0
   local top_drift_attempt_limit=3
   local startup_settle_pending=1
 
   # Enable auto-tracking once at patrol start (stays on permanently).
-  # Only disabled on schedule pause and shutdown.
+  # Only disabled on schedule pause and shutdown. The main loop retries a failure.
   if [[ "$dyn_tracking" == "true" ]]; then
+    printf -v tracking_attempt_at '%(%s)T' -1
     if set_auto_tracking "$cam_id" "$cam_name" "$tracking_types_json" "enabled" "$tracking_with_zoom"; then
       tracking_enabled=1
     fi
@@ -1609,6 +1610,7 @@ patrol_camera() {
       acquisition_streak=0
       # Re-enable auto-tracking after schedule pause
       if [[ "$dyn_tracking" == "true" ]] && (( tracking_enabled == 0 )); then
+        printf -v tracking_attempt_at '%(%s)T' -1
         if set_auto_tracking "$cam_id" "$cam_name" "$tracking_types_json" "enabled" "$tracking_with_zoom"; then
           tracking_enabled=1
         fi
@@ -1625,6 +1627,14 @@ patrol_camera() {
     fi
 
     local now; now=$(date +%s)
+
+    # An attempt time in the future means that the clock stepped back.
+    if [[ "$dyn_tracking" == "true" ]] && (( tracking_enabled == 0 && (now - tracking_attempt_at >= 60 || now < tracking_attempt_at) )); then
+      tracking_attempt_at=$now
+      if set_auto_tracking "$cam_id" "$cam_name" "$tracking_types_json" "enabled" "$tracking_with_zoom"; then
+        tracking_enabled=1
+      fi
+    fi
 
     # --- Check for external control (manual PTZ use) ---
     local hold_returned=0
