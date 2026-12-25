@@ -6,7 +6,7 @@ setup() { auth_prepare; }
 
 @test "a rejected hourly login keeps the old session until a new login works" {
   local mode
-  for mode in rate-limited failure transfer empty malformed no-csrf; do
+  for mode in rate-limited failure transfer empty malformed no-csrf no-cookie; do
     rm -rf "$AUTH_AUDIT_DIR"
     mkdir -p "$AUTH_AUDIT_DIR"
     AUTH_MODE=success
@@ -79,4 +79,42 @@ setup() { auth_prepare; }
   [[ "$output" == *'__due logins=3'* ]]
   [[ "$output" == *'__doubled logins=3'* ]]
   [[ "$output" == *'__recovered logins=4 stored=yes'* ]]
+}
+
+@test "a failed cookie rename leaves no session instead of a mixed session" {
+  run backoff_publish_probe cookie
+  [ "$status" -eq 0 ]
+  [[ "$output" == *'Auth failed — cannot replace the session files'* ]]
+  [[ "$output" == *'__rejected last_auth=0'* ]]
+  [[ "$output" == *$'__after logins=2 headers= cookie=jar-sample-session-one'* ]]
+  [[ "$output" == *'__waiting logins=2'* ]]
+  [[ "$output" == *'__renewed logins=3 headers=TOKEN: sample-session-two|X-CSRF-Token: sample-csrf-two cookie=jar-sample-session-two'* ]]
+}
+
+@test "a failed header rename keeps the complete old session" {
+  run backoff_publish_probe headers
+  [ "$status" -eq 0 ]
+  [[ "$output" == *'Auth failed — cannot replace the session files'* ]]
+  [[ "$output" == *'__after logins=2 headers=TOKEN: sample-session-one|X-CSRF-Token: sample-csrf-one cookie=jar-sample-session-one'* ]]
+}
+
+@test "a login reply without a cookie is rejected with its reason" {
+  run auth_probe no-cookie
+  [ "$status" -eq 0 ]
+  [[ "$output" == *'Auth failed — no session cookie in login reply'* ]]
+  [[ "$output" == *'__session-kept'* ]]
+}
+
+@test "the cookie check accepts curl jar lines and rejects comments" {
+  local jar="$BATS_TEST_TMPDIR/jar"
+  printf '# Netscape HTTP Cookie File\n\n#HttpOnly_127.0.0.1\tFALSE\t/\tTRUE\t0\tTOKEN\tsample\n' > "$jar"
+  _api_jar_has_cookie "$jar"
+  printf '# Netscape HTTP Cookie File\n\n127.0.0.1\tFALSE\t/\tTRUE\t0\tTOKEN\tsample' > "$jar"
+  _api_jar_has_cookie "$jar"
+  printf '# Netscape HTTP Cookie File\n# comment\n\n' > "$jar"
+  run _api_jar_has_cookie "$jar"
+  [ "$status" -eq 1 ]
+  : > "$jar"
+  run _api_jar_has_cookie "$jar"
+  [ "$status" -eq 1 ]
 }

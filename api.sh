@@ -251,6 +251,17 @@ api_auth() {
   log "api" "info" "Authenticated"
 }
 
+# Returns 0 if the jar has a cookie. curl also writes a jar without cookies.
+_api_jar_has_cookie() {
+  local line
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    # curl puts this prefix before a cookie that scripts cannot read.
+    [[ "$line" != '#HttpOnly_'* ]] || return 0
+    [[ -z "$line" || "$line" == '#'* ]] || return 0
+  done < "$1"
+  return 1
+}
+
 # Write the new session to separate files. Protect can still accept the old
 # session, so a failed login must not remove it.
 _api_login() {
@@ -289,8 +300,21 @@ _api_login() {
     log "api" "error" "Auth failed — no CSRF token in login reply"
     return 1
   fi
-  printf 'TOKEN: %s\nX-CSRF-Token: %s\n' "$token" "$csrf_token" > "$_AUTH_HEADERS_TEMP.new" || return 1
-  mv -f "$_COOKIE_TEMP.new" "$_COOKIE_TEMP" && mv -f "$_AUTH_HEADERS_TEMP.new" "$_AUTH_HEADERS_TEMP" || return 1
+  if ! _api_jar_has_cookie "$_COOKIE_TEMP.new"; then
+    log "api" "error" "Auth failed — no session cookie in login reply"
+    return 1
+  fi
+  if ! printf 'TOKEN: %s\nX-CSRF-Token: %s\n' "$token" "$csrf_token" > "$_AUTH_HEADERS_TEMP.new" ||
+      ! mv -f "$_AUTH_HEADERS_TEMP.new" "$_AUTH_HEADERS_TEMP"; then
+    log "api" "error" "Auth failed — cannot replace the session files"
+    return 1
+  fi
+  if ! mv -f "$_COOKIE_TEMP.new" "$_COOKIE_TEMP"; then
+    # The headers are new and the cookie is old. No session is better than a mixed one.
+    : > "$_AUTH_HEADERS_TEMP" || rm -f "$_AUTH_HEADERS_TEMP"
+    log "api" "error" "Auth failed — cannot replace the session files"
+    return 1
+  fi
   _TOKEN=$token; _CSRF_TOKEN=$csrf_token
 }
 
