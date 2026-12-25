@@ -3,12 +3,15 @@
 load supervisor_helper
 
 @test "a configuration error exit keeps status 1 through the shutdown trap" {
-  run supervisor_probe '{"auto_discover":"off"}'
-  assert_contains "$output" 'auto_discover is disabled'
-  assert_contains "$output" 'Shutdown complete'
-  [ "$status" -eq 1 ]
-  # No login for a configuration that cannot patrol, and a slow restart.
-  [ "$(supervisor_trace)" = 'main-sleep 300 at 1000' ]
+  local value
+  for value in false '"off"'; do
+    run supervisor_probe "{\"auto_discover\":$value}"
+    assert_contains "$output" 'auto_discover is disabled'
+    assert_contains "$output" 'Shutdown complete'
+    [ "$status" -eq 1 ]
+    # No login for a configuration that cannot patrol, and a slow restart.
+    [ "$(supervisor_trace)" = 'main-sleep 300 at 1000' ]
+  done
 }
 
 @test "a strict-shell stop exits with a nonzero status" {
