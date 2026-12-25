@@ -3,6 +3,8 @@ Description=UniFi PTZ Patrol with Motion-Aware Tracking
 After=network-online.target unifi-protect.service
 Wants=network-online.target
 Documentation=https://github.com/iceteaSA/unifi-ptz-better-patrol
+# The recorder runs unattended, so systemd must never stop its restart attempts.
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
