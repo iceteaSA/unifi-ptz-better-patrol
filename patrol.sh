@@ -631,6 +631,23 @@ set_auto_tracking() {
   fi
 }
 
+# Try a failed enable request again, at most once in 60 seconds.
+# Argument: current time. Reads/writes these caller-scope variables directly:
+#   dyn_tracking tracking_enabled tracking_attempt_at tracking_types_json
+#   tracking_with_zoom cam_id cam_name and the sched_* window
+_patrol_retry_auto_tracking() {
+  local now=$1
+  [[ "$dyn_tracking" == "true" ]] || return 0
+  # An attempt time in the future means that the clock stepped back.
+  (( tracking_enabled == 0 && (now - tracking_attempt_at >= 60 || now < tracking_attempt_at) )) || return 0
+  tracking_attempt_at=$now
+  # A hold can continue after its schedule window ends.
+  is_within_schedule "$sched_start" "$sched_end" "$sched_days" "$sched_constrain_start_minute" "$sched_constrain_end_minute" || return 0
+  if set_auto_tracking "$cam_id" "$cam_name" "$tracking_types_json" "enabled" "$tracking_with_zoom"; then
+    tracking_enabled=1
+  fi
+}
+
 # These values use caller scope to prevent poll-time parsing.
 # Reads/writes these caller-scope variables directly (not local to this
 # function, shared through Bash dynamic scoping):
@@ -1715,13 +1732,7 @@ patrol_camera() {
 
     local now; now=$(date +%s)
 
-    # An attempt time in the future means that the clock stepped back.
-    if [[ "$dyn_tracking" == "true" ]] && (( tracking_enabled == 0 && (now - tracking_attempt_at >= 60 || now < tracking_attempt_at) )); then
-      tracking_attempt_at=$now
-      if set_auto_tracking "$cam_id" "$cam_name" "$tracking_types_json" "enabled" "$tracking_with_zoom"; then
-        tracking_enabled=1
-      fi
-    fi
+    _patrol_retry_auto_tracking "$now"
 
     # Without positions, patrol cannot find a missed goto or manual control.
     local preset_max_age=3600
@@ -1986,6 +1997,10 @@ patrol_camera() {
       fi
       waited=$((waited + 5))
       api_ensure_auth
+      # An uncapped hold can last for hours, so the main loop is not sufficient.
+      local tracking_now
+      printf -v tracking_now '%(%s)T' -1
+      _patrol_retry_auto_tracking "$tracking_now"
       if is_tracking "$cam_id" "$motion_hold" "$last_goto_ts" "$settle_seconds" "$top_state"; then
         activity_active=1
       else

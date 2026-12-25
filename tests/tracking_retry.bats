@@ -43,3 +43,20 @@ load tracking_retry_helper
   assert_contains "$output" '__end tracking_enabled=1'
   [[ "$output" == *$'__patches=1000 530' ]]
 }
+
+@test "an open smart event does not block the next enable attempt" {
+  RETRY_SMART_UNTIL=1360 RETRY_END=1400
+  run tracking_retry_probe '{"dynamic_auto_tracking":true,"dwell_seconds":10,"max_smart_wait":0}'
+  [ "$status" -eq 0 ]
+  assert_contains "$output" '__end tracking_enabled=1'
+  # The request must not end the hold or start a second one.
+  assert_contains "$output" 'Activity hold ended after 360s (tracking 0s, smart 360s, motion 0s)'
+  [[ "$output" == *$'__patches=1000 1060' ]]
+}
+
+@test "a hold keeps the 60-second limit and stops attempts after the schedule window" {
+  RETRY_FAILS=99 RETRY_SMART_UNTIL=1360 RETRY_END=1360 RETRY_CLOSE_AT=1150
+  run tracking_retry_probe '{"dynamic_auto_tracking":true,"dwell_seconds":10,"max_smart_wait":0}'
+  [ "$status" -eq 0 ]
+  [[ "$output" == *$'__patches=1000 1060 1120' ]]
+}
