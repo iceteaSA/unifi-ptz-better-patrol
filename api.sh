@@ -14,6 +14,8 @@ _BODY_TEMP=""
 _TOKEN=""
 _CSRF_TOKEN=""
 _LAST_AUTH=0
+_AUTH_WAIT=0
+_AUTH_DELAY=0
 _LAST_HTTP_CODE=0
 _LAST_CURL_RC=0
 _LAST_BODY=""
@@ -50,6 +52,9 @@ api_init() {
 
 api_cleanup() {
   rm -f "$_COOKIE_TEMP" "$_HEADERS_TEMP" "$_AUTH_HEADERS_TEMP" "$_BODY_TEMP"
+  # An empty base path means that api_init did not make these files.
+  [[ -z "$_COOKIE_TEMP" ]] || rm -f "$_COOKIE_TEMP.new" "$_COOKIE_TEMP.wait"
+  [[ -z "$_AUTH_HEADERS_TEMP" ]] || rm -f "$_AUTH_HEADERS_TEMP.new"
   local pids
   pids=$(jobs -p)
   if [[ -n "$pids" ]]; then
@@ -177,14 +182,54 @@ log() {
 # Auth
 # ---------------------------------------------------------------------------
 
+# Sets _AUTH_WAIT to the seconds before the next permitted login request, and
+# _AUTH_DELAY to the delay after the last failed login. Both are 0 if there is none.
+# The file keeps this state for logins that run in command substitutions.
+_api_auth_read_wait() {
+  local now next="" delay=""
+  _AUTH_WAIT=0; _AUTH_DELAY=0
+  [[ -s "$_COOKIE_TEMP.wait" ]] || return 0
+  read -r next delay < "$_COOKIE_TEMP.wait" || true
+  [[ "$next" =~ ^[0-9]+$ && "$delay" =~ ^[0-9]+$ ]] || return 0
+  _AUTH_DELAY=$delay
+  printf -v now '%(%s)T' -1
+  # A remainder longer than the delay means that the clock stepped back.
+  if (( next > now && next - now <= delay )); then _AUTH_WAIT=$(( next - now )); fi
+}
+
+# Log in, or return 1 without a request while the delay after a failure runs.
+# Repeated logins can keep a rate limit active, and an activity hold has no
+# other backoff.
 api_auth() {
-  local response payload curl_rc=0
-  _TOKEN=""; _CSRF_TOKEN=""; _LAST_AUTH=0
-  : > "$_AUTH_HEADERS_TEMP" || return 1
+  _api_auth_read_wait
+  if (( _AUTH_WAIT > 0 )); then
+    log "api" "debug" "Login delayed after a failure — next attempt in ${_AUTH_WAIT}s"
+    return 1
+  fi
+  if ! _api_login; then
+    _LAST_AUTH=0
+    local now delay=$(( _AUTH_DELAY > 0 ? _AUTH_DELAY * 2 : 10 ))
+    (( delay <= 300 )) || delay=300
+    printf -v now '%(%s)T' -1
+    ( umask 077; printf '%s %s\n' "$(( now + delay ))" "$delay" > "$_COOKIE_TEMP.wait" ) || true
+    return 1
+  fi
+  [[ ! -s "$_COOKIE_TEMP.wait" ]] || : > "$_COOKIE_TEMP.wait" || true
+  _LAST_AUTH=$(date +%s)
+  _CONSECUTIVE_FAILURES=0
+  log "api" "info" "Authenticated"
+}
+
+# Write the new session to separate files. Protect can still accept the old
+# session, so a failed login must not remove it.
+_api_login() {
+  local response payload curl_rc=0 token csrf_token
+  ( umask 077; : > "$_COOKIE_TEMP.new" && : > "$_AUTH_HEADERS_TEMP.new" ) || return 1
   : > "$_HEADERS_TEMP"
   payload=$(jq -nc --rawfile u <(printf '%s' "$_USERNAME") --rawfile p <(printf '%s' "$_PASSWORD") \
     '{username:$u, password:$p, rememberMe:true, token:""}') || return 1
-  response=$(curl -q -k --connect-timeout 3 --max-time 10 -D "$_HEADERS_TEMP" -c "$_COOKIE_TEMP" -s -X POST \
+  # curl can replace the cookie file, so the umask also applies to curl.
+  response=$(umask 077; curl -q -k --connect-timeout 3 --max-time 10 -D "$_HEADERS_TEMP" -c "$_COOKIE_TEMP.new" -s -X POST \
     -H "Content-Type: application/json" \
     --data-binary @- \
     "$_NVR_ADDRESS/api/auth/login" <<< "$payload") || curl_rc=$?
@@ -193,8 +238,8 @@ api_auth() {
     return 1
   fi
 
-  _TOKEN=$(printf '%s' "$response" | jq -r '.deviceToken // empty' 2>/dev/null) || _TOKEN=""
-  if [[ -z "$_TOKEN" ]]; then
+  token=$(printf '%s' "$response" | jq -r '.deviceToken // empty' 2>/dev/null) || token=""
+  if [[ -z "$token" ]]; then
     local protocol header_code _ login_http="" http_info=""
     while IFS=$' \t\r' read -r protocol header_code _; do
       if [[ "$protocol" == HTTP/* && "$header_code" =~ ^[0-9]{3}$ ]]; then login_http=$header_code; fi
@@ -207,28 +252,28 @@ api_auth() {
     fi
     return 1
   fi
-  _CSRF_TOKEN=$(grep -i 'x-csrf-token:' "$_HEADERS_TEMP" | awk '{print $2}' | tr -d '\r') || true
+  csrf_token=$(grep -i 'x-csrf-token:' "$_HEADERS_TEMP" | awk '{print $2}' | tr -d '\r') || true
 
-  if [[ -z "$_CSRF_TOKEN" ]]; then
-    _TOKEN=""; _CSRF_TOKEN=""
+  if [[ -z "$csrf_token" ]]; then
     log "api" "error" "Auth failed — no CSRF token in login reply"
     return 1
   fi
-  printf 'TOKEN: %s\nX-CSRF-Token: %s\n' "$_TOKEN" "$_CSRF_TOKEN" > "$_AUTH_HEADERS_TEMP" || return 1
-  _LAST_AUTH=$(date +%s)
-  _CONSECUTIVE_FAILURES=0
-  log "api" "info" "Authenticated"
+  printf 'TOKEN: %s\nX-CSRF-Token: %s\n' "$token" "$csrf_token" > "$_AUTH_HEADERS_TEMP.new" || return 1
+  mv -f "$_COOKIE_TEMP.new" "$_COOKIE_TEMP" && mv -f "$_AUTH_HEADERS_TEMP.new" "$_AUTH_HEADERS_TEMP" || return 1
+  _TOKEN=$token; _CSRF_TOKEN=$csrf_token
 }
 
 # Wait for a good login. There is no attempt limit: after a power cut, Protect
 # can start much later than this service.
 api_auth_until_ready() {
-  local attempt=0 delay=10
+  local attempt=0 delay
   until api_auth; do
     attempt=$(( attempt + 1 ))
+    # Sleep for the login delay itself, so that the next attempt sends a request.
+    _api_auth_read_wait
+    delay=$(( _AUTH_WAIT > 0 ? _AUTH_WAIT : 10 ))
     log "api" "warn" "Auth attempt $attempt failed — retrying in ${delay}s"
     sleep "$delay"
-    delay=$(( delay * 2 > 300 ? 300 : delay * 2 ))
   done
 }
 

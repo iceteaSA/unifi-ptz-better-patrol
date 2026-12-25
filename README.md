@@ -621,6 +621,8 @@ The patrol hold checks these signals in priority order:
 - **Exponential backoff**: After 3+ consecutive failures, backs off 10s->20s->40s->...->120s
 - **Per-camera restart**: If a patrol loop crashes, it restarts after 10 seconds
 - **No-preset backoff**: Cameras with fewer than 2 presets re-check every 5 minutes instead of spamming retries
+- **Login delay**: After a failed login, patrol sends no login request for 10 seconds. The delay doubles after each failure to a maximum of 300 seconds. A good login resets it. Each camera process has its own delay
+- **Session renewal**: If a login fails, patrol continues to use the old session until a new login works
 - **Startup retry**: The login and the camera discovery have no attempt limit. Each delay starts at 10 seconds and doubles to a maximum of 300 seconds. After a power cut, patrol waits until Protect and the cameras are ready.
 - **Service restart**: The service exits with status 0 only for a requested stop. systemd starts it again 10 seconds after each other exit.
 - **Camera disconnect handling**: Treats disconnected cameras as "active" (fail-safe hold)

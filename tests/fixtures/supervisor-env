@@ -80,7 +80,10 @@ curl() {
       builtin printf 'cameras %s %s\n' "$SUP_COUNT" "$state" >> "$SUP_DIR/trace"
       body="[{\"id\":\"cam1\",\"name\":\"Cam\",\"state\":\"$state\",\"featureFlags\":{\"isPtz\":true}}]"
       ;;
-    */ptz/preset) body='[{"slot":0,"ptz":{"pan":1,"tilt":1,"zoom":0}},{"slot":1,"ptz":{"pan":1,"tilt":1,"zoom":0}}]' ;;
+    */ptz/preset)
+      body='[{"slot":0,"ptz":{"pan":1,"tilt":1,"zoom":0}},{"slot":1,"ptz":{"pan":1,"tilt":1,"zoom":0}}]'
+      [[ "${SUP_NO_PRESETS:-0}" == 0 ]] || body='[]'
+      ;;
     */ptz/position) body='{"steps":{"pan":1,"tilt":1,"zoom":0}}' ;;
     */goto/*) builtin printf 'goto %s\n' "${url##*/}" >> "$SUP_DIR/trace" ;;
     */api/cameras/cam1) body='{"id":"cam1","name":"Cam","state":"CONNECTED"}' ;;

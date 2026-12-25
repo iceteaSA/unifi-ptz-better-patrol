@@ -72,3 +72,12 @@ load supervisor_helper
   assert_contains "$(supervisor_trace)" $'child-login 8 ok'
   assert_contains "$(supervisor_trace)" 'goto 0'
 }
+
+@test "a camera process survives a failed login between patrol restarts" {
+  run supervisor_probe '{"reauth_seconds":100}' SUP_NO_PRESETS=1 SUP_CHILD_LOGIN_FAILS='2 3' SUP_STOP_ON='child-login 4 ok'
+  assert_contains "$output" 'No presets — will re-check in 5 minutes'
+  assert_not_contains "$output" 'will relaunch on next discovery'
+  assert_contains "$(supervisor_trace)" 'child-login 3 failed'
+  assert_contains "$(supervisor_trace)" 'child-login 4 ok'
+  [ "$status" -eq 0 ]
+}

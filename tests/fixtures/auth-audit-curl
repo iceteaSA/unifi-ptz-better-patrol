@@ -1,16 +1,21 @@
 #!/usr/bin/env bash
 printf '%s\0' "$@" > "$AUTH_AUDIT_DIR/curl-$BASHPID.argv"
-headers="" body="" previous="" auth=0 header_file=""
+headers="" body="" previous="" auth=0 header_file="" jar="" sent_jar=""
 for argument in "$@"; do
   case "$previous" in
     -D) headers=$argument ;;
     -o) body=$argument ;;
+    -c) jar=$argument ;;
+    -b) sent_jar=$argument ;;
     -H|--header) [[ "$argument" != @* ]] || header_file=${argument#@} ;;
   esac
   [[ "$argument" != */api/auth/login ]] || auth=1
   previous=$argument
 done
 if (( auth )); then
+  printf 'login\n' >> "$AUTH_AUDIT_DIR/logins"
+  # The server can also set a cookie in a rejected login reply.
+  if [[ "$AUTH_MODE" == success ]]; then printf 'jar-%s' "$AUTH_TOKEN" > "$jar"; else printf 'jar-%s' "$AUTH_MODE" > "$jar"; fi
   if [[ " $* " == *' --data-binary @- '* ]]; then
     input=""
     while IFS= read -r line || [[ -n "$line" ]]; do input+="$line"$'\n'; done
@@ -36,6 +41,8 @@ if (( auth )); then
 else
   if [[ -n "$header_file" && -f "$header_file" ]]; then
     printf '%s\n' "$(< "$header_file")" > "$AUTH_AUDIT_DIR/request-$BASHPID.headers"
+    printf '%s' "$(< "$header_file")" > "$AUTH_AUDIT_DIR/request.headers"
+    [[ ! -f "$sent_jar" ]] || printf '%s' "$(< "$sent_jar")" > "$AUTH_AUDIT_DIR/request.cookie"
   fi
   [[ -z "$body" || "$body" == /dev/null ]] || printf '{}' > "$body"
   printf 200
