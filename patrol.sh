@@ -393,16 +393,25 @@ _patrol_reissue_failed_goto() {
 
 # Read the preset list again. Reads/writes these caller-scope variables directly:
 #   cam_id cam_name preset_positions preset_read_at
-# Returns 0 only if the list changed. A failed read also gives an empty list, so
-# an empty list never replaces the current one.
+# Returns 0 only if a position changed. A slot keeps its old position if the reply
+# omits it or has no usable coordinates. Without a target, patrol would not find a
+# missed goto. A failed read gives an empty list, so it changes nothing.
 _patrol_refresh_presets() {
-  local fresh
+  local fresh merged
   printf -v preset_read_at '%(%s)T' -1
   fresh=$(api_get_preset_positions "$cam_id")
   if [[ "$fresh" != \[* || "$fresh" == '[]' || "$fresh" == "$preset_positions" ]]; then
     return 1
   fi
-  preset_positions=$fresh
+  merged=$(jq -nc --slurpfile old <(printf '%s' "$preset_positions") --slurpfile new <(printf '%s' "$fresh") '
+    def usable: [.pan, .tilt, .zoom] | all(.[]; type == "number" and . >= 0);
+    $old[0] as $old | $new[0] as $new
+    | [$old[] as $o | first($new[] | select(.slot == $o.slot and usable)) // $o]
+      + [$new[] | select(.slot as $slot | all($old[]; .slot != $slot))]
+    | if . == $old then empty else . end
+  ' 2>/dev/null) || return 1
+  [[ -n "$merged" ]] || return 1
+  preset_positions=$merged
   log "$cam_name" "info" "Preset list changed in Protect — using the new positions"
 }
 

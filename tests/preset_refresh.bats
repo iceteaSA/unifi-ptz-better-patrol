@@ -83,3 +83,19 @@ load preset_refresh_helper
   assert_contains "$output" 'Re-issued goto for slot 0'
   assert_contains "$output" '__goto=0 now=1004'
 }
+
+@test "a refresh without usable coordinates for a slot keeps its target" {
+  local slot0
+  for slot0 in omit '{"slot":0,"pan":null,"tilt":null,"zoom":null},' '{"slot":0,"pan":7000,"tilt":10000,"zoom":null},' '{"slot":0,"pan":-1,"tilt":10000,"zoom":97},'; do
+    rm -f "$GOOD_MOVE_DIR/cam-1"
+    REFRESH_SLOT0=$slot0 MOVE_POSITION_OFFSET=1500 REFRESH_MOVED_AT=1002
+    run refresh_probe 1100
+    assert_contains "$output" '__end gotos='
+    # Slot 4 did change, so the reply was used.
+    assert_contains "$output" 'Preset list changed in Protect — using the new positions'
+    assert_contains "$output" 'Re-issued goto for slot 0'
+    assert_contains "$output" '__goto=0 now=1004'
+    assert_contains "$output" 'advancing patrol'
+    [ ! -e "$GOOD_MOVE_DIR/cam-1" ]
+  done
+}
