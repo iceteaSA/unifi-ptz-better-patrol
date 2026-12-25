@@ -75,3 +75,11 @@ load preset_refresh_helper
   assert_contains "$output" '__end gotos='
   [[ "$output" == *'__reads=1000 524' ]]
 }
+
+@test "a change at a different preset does not delay the retry of a missed goto" {
+  MOVE_POSITION_OFFSET=1500 REFRESH_MOVED_AT=1002
+  run refresh_probe 1010
+  assert_contains "$output" 'Preset list changed in Protect — using the new positions'
+  assert_contains "$output" 'Re-issued goto for slot 0'
+  assert_contains "$output" '__goto=0 now=1004'
+}
