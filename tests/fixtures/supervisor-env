@@ -55,7 +55,7 @@ sleep() {
   if (( SUP_COUNT > ${SUP_SLEEP_LIMIT:-40} )); then
     builtin printf 'limit\n' >> "$SUP_DIR/trace"
     # A camera process that stays alive would keep the output of the test open.
-    kill -KILL "${_CHILD_PIDS[@]}" 2>/dev/null
+    kill -KILL "${_CHILD_PIDS[@]}" 2>/dev/null || true
     sup_stop KILL
   fi
 }
