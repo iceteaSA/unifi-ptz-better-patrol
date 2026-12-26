@@ -69,7 +69,7 @@ api_init() {
 api_cleanup() {
   rm -f "$_COOKIE_TEMP" "$_HEADERS_TEMP" "$_AUTH_HEADERS_TEMP" "$_BODY_TEMP"
   # An empty base path means that api_init did not make these files.
-  [[ -z "$_COOKIE_TEMP" ]] || rm -f "$_COOKIE_TEMP.new" "$_COOKIE_TEMP.wait"
+  [[ -z "$_COOKIE_TEMP" ]] || rm -f "$_COOKIE_TEMP.new" "$_COOKIE_TEMP.wait" "$_COOKIE_TEMP.nolimit"
   [[ -z "$_AUTH_HEADERS_TEMP" ]] || rm -f "$_AUTH_HEADERS_TEMP.new"
   local pids
   pids=$(jobs -p)
@@ -268,6 +268,15 @@ _api_login_ledger() {
   { printf '%s\n' "${used[@]}" "$now" > "$ledger"; } 2>/dev/null || return 2
 }
 
+# Write the warning one time for each process. Callers can discard the output of a
+# command substitution, so that only leaves the mark file. api_ensure_auth then
+# writes the warning in the process itself.
+_api_login_limit_warn() {
+  [[ "$_LOGIN_LIMIT_WARNED" == 0 && "$BASHPID" == "$_API_OWNER_PID" ]] || return 0
+  _LOGIN_LIMIT_WARNED=1
+  log "api" "warn" "Cannot use the shared login limit in $LOGIN_LIMIT_DIR — only the login delay of each process applies" >&2
+}
+
 # Log in, or return 1 without a request while the delay after a failure runs or
 # the shared limit has no free slot. Repeated logins can keep a rate limit
 # active, and an activity hold has no other backoff.
@@ -336,10 +345,9 @@ _api_login() {
   # Its time in the ledger is then the time of the request.
   _api_login_slot || slot=$?
   (( slot != 1 )) || return 2
-  # A command substitution cannot keep the flag, so it does not write the warning.
-  if (( slot != 0 && _LOGIN_LIMIT_WARNED == 0 )) && [[ "$BASHPID" == "$_API_OWNER_PID" ]]; then
-    _LOGIN_LIMIT_WARNED=1
-    log "api" "warn" "Cannot use the shared login limit in $LOGIN_LIMIT_DIR — only the login delay of each process applies" >&2
+  if (( slot != 0 )); then
+    ( umask 077; : > "$_COOKIE_TEMP.nolimit" ) 2>/dev/null || true
+    _api_login_limit_warn
   fi
   # curl can replace the cookie file, so the umask also applies to curl.
   response=$(umask 077; curl -q -k --connect-timeout 3 --max-time 10 -D "$_HEADERS_TEMP" -c "$_COOKIE_TEMP.new" -s -X POST \
@@ -496,6 +504,7 @@ api_use_session() {
 }
 
 api_ensure_auth() {
+  [[ ! -e "$_COOKIE_TEMP.nolimit" ]] || _api_login_limit_warn
   local now; now=$(date +%s)
   if (( now - _LAST_AUTH >= _REAUTH_SECONDS )); then
     api_auth

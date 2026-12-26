@@ -97,3 +97,13 @@ count_lines() {
   [[ "$output" == *'__stepped rc=1 wait=1 delay=0 logins=4 ledger=500 500 500 500'* ]]
   [[ "$output" == *'__free rc=0 wait=0 delay=0 logins=5 ledger=561'* ]]
 }
+
+@test "a fallback in a command substitution writes the warning one time and not to its output" {
+  run limit_quiet_fallback_probe
+  [ "$status" -eq 0 ]
+  count_lines 'Cannot use the shared login limit'
+  [ "$LINES_FOUND" -eq 1 ]
+  [[ "$output" == *'Cannot use the shared login limit'*'__next_poll'* ]]
+  [[ "$output" == *'__quiet logins=3'* ]]
+  [[ "$output" != *'__captured'* && "$output" != *'__left'* ]]
+}

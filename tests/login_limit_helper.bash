@@ -263,3 +263,32 @@ limit_subshell_session_probe() {
     api_ensure_auth )
   builtin printf '__due logins=%s\n' "$(backoff_logins)"
 }
+
+# The first fallback occurs in a command substitution, the second in the process.
+limit_quiet_fallback_probe() {
+  local captured
+  limit_prepare 1000
+  api_init || return
+  api_auth || return
+  rm -f "$LOGIN_LIMIT_DIR/login.lock"
+  mkdir "$LOGIN_LIMIT_DIR/login.lock"
+  # shellcheck disable=SC2329 # The retry wrapper calls these stubs.
+  sleep() { :; }
+  # shellcheck disable=SC2329
+  curl() {
+    if [[ "$*" == */api/auth/login* ]]; then command curl "$@"; return; fi
+    builtin printf 401
+  }
+  backoff_time 1100
+  # Some callers discard stderr, and the warning must not be lost there.
+  captured=$(api_get_with_retry /cameras/cam1 1 0 2>/dev/null) || true
+  [[ "$captured" == *Authenticated* && "$captured" != *'Cannot use the shared login limit'* ]] ||
+    builtin printf '__captured %s\n' "$captured"
+  api_ensure_auth
+  builtin printf '__next_poll\n'
+  backoff_time 5000
+  api_auth || return
+  builtin printf '__quiet logins=%s\n' "$(backoff_logins)"
+  api_cleanup
+  [[ ! -e "$_COOKIE_TEMP.nolimit" ]] || builtin printf '__left\n'
+}
