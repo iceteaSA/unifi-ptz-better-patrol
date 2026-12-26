@@ -1,0 +1,84 @@
+#!/usr/bin/env bats
+
+load login_limit_helper
+
+setup() { auth_prepare; }
+
+# Sets LINES_FOUND to the number of output lines that contain the text.
+count_lines() {
+  local line
+  LINES_FOUND=0
+  while IFS= read -r line; do
+    [[ "$line" != *"$1"* ]] || LINES_FOUND=$(( LINES_FOUND + 1 ))
+  done <<< "$output"
+}
+
+@test "a fifth login in 60 seconds sends no request and a free slot sends it" {
+  run limit_full_probe
+  [ "$status" -eq 0 ]
+  [[ "$output" == *'Login delayed by the shared limit (4 in 60s) — next free slot in 31s'* ]]
+  [[ "$output" == *'__full rc=1 wait=31 delay=0 logins=0 ledger=1000 1010 1020 1030'* ]]
+  [[ "$output" == *'__boundary rc=1 wait=1 delay=0 logins=0 '* ]]
+  [[ "$output" == *'__free rc=0 wait=0 delay=0 logins=1 ledger=1010 1020 1030 1061'* ]]
+}
+
+@test "failed login requests use slots of the shared limit" {
+  run limit_failed_probe
+  [ "$status" -eq 0 ]
+  [[ "$output" == *'__process4 rc=1 wait=0 delay=10 logins=4 ledger=1000 1000 1000 1000'* ]]
+  [[ "$output" == *'__process5 rc=1 wait=61 delay=0 logins=4 '* ]]
+}
+
+@test "only one of two processes gets the last slot" {
+  run limit_race_probe
+  [ "$status" -eq 0 ]
+  [[ "$output" == *'__race logins=1 ledger=990 991 992 1000'* ]]
+  [[ "$output" == *'Login delayed by the shared limit (4 in 60s) — next free slot in 51s'* ]]
+  [[ "$output" != *'Cannot use the shared login limit'* ]]
+}
+
+@test "a lock or ledger that is not usable gives one warning and the own login delay" {
+  local item
+  for item in lock ledger directory flock held; do
+    rm -rf "$AUTH_AUDIT_DIR" "$LOGIN_LIMIT_DIR"
+    mkdir -p "$AUTH_AUDIT_DIR"
+    run limit_fallback_probe "$item"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *'__first rc=1 wait=0 delay=10 logins=1 '* ]]
+    [[ "$output" == *'Login delayed after a failure — next attempt in 10s'* ]]
+    [[ "$output" == *'__delayed rc=1 wait=10 delay=10 logins=1 '* ]]
+    [[ "$output" == *'__second rc=0 wait=0 delay=0 logins=2 '* ]]
+    count_lines 'Cannot use the shared login limit'
+    [ "$LINES_FOUND" -eq 1 ]
+  done
+}
+
+@test "the startup retry sleeps until the shared limit has a free slot" {
+  run limit_ready_probe
+  [ "$status" -eq 0 ]
+  count_lines '__sleep'
+  [ "$LINES_FOUND" -eq 1 ]
+  [[ "$output" == *'__sleep 31'* ]]
+  [[ "$output" == *'__ready at=1061 logins=1'* ]]
+}
+
+@test "a login that the shared limit stops does not mark an endpoint as denied" {
+  run limit_reauth_probe
+  [ "$status" -eq 0 ]
+  [[ "$output" == *'Login delayed by the shared limit'* ]]
+  [[ "$output" == *$'__denied logins=1 endpoints=\n'* ]]
+  [[ "$output" == *'__free logins=2'* ]]
+}
+
+@test "ledger times after a clock step back do not block a login" {
+  run limit_clock_back_probe
+  [ "$status" -eq 0 ]
+  [[ "$output" == *'__clock_back rc=0 wait=0 delay=0 logins=1 ledger=1000'* ]]
+}
+
+@test "discover.sh tells the operator when the shared limit stops its login" {
+  run limit_discover_probe
+  [ "$status" -eq 1 ]
+  [[ "$output" == *'The shared login limit has no free slot — run this command again in '* ]]
+  [ ! -e "$AUTH_AUDIT_DIR/logins" ]
+}

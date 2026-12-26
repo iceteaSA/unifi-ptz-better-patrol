@@ -1,0 +1,205 @@
+#!/usr/bin/env bash
+
+# shellcheck source=/dev/null
+source "$BATS_TEST_DIRNAME/auth_backoff_helper.bash"
+
+# Arguments: virtual time, then the login times in the shared ledger.
+limit_prepare() {
+  BACKOFF_NOW_FILE="$BATS_TEST_TMPDIR/backoff-now"
+  backoff_time "$1"
+  shift
+  mkdir -p "$LOGIN_LIMIT_DIR"
+  (( $# == 0 )) || builtin printf '%s\n' "$@" > "$LOGIN_LIMIT_DIR/logins"
+}
+
+limit_ledger() {
+  local -a times=()
+  [[ ! -f "$LOGIN_LIMIT_DIR/logins" ]] || builtin mapfile -t times < "$LOGIN_LIMIT_DIR/logins"
+  builtin printf '%s' "${times[*]}"
+}
+
+# Argument: label. Runs one login and reports its result and side channels.
+limit_login() {
+  local rc=0
+  api_auth || rc=$?
+  builtin printf '__%s rc=%s wait=%s delay=%s logins=%s ledger=%s\n' \
+    "$1" "$rc" "$_AUTH_WAIT" "$_AUTH_DELAY" "$(backoff_logins)" "$(limit_ledger)"
+}
+
+limit_full_probe() {
+  limit_prepare 1030 1000 1010 1020 1030
+  api_init || return
+  limit_login full
+  backoff_time 1060
+  limit_login boundary
+  backoff_time 1061
+  limit_login free
+}
+
+# Each failed login comes from a different process, so no login delay applies.
+limit_failed_probe() {
+  local process
+  limit_prepare 1000
+  AUTH_MODE=rate-limited
+  for process in 1 2 3 4 5; do
+    ( api_init || exit; limit_login "process$process" )
+  done
+}
+
+# Two processes read the ledger before one of them can write it, if there is no lock.
+limit_race_probe() {
+  local process
+  limit_prepare 1000 990 991 992
+  # shellcheck disable=SC2329 # The ledger check calls this stub.
+  mapfile() { builtin mapfile "$@"; command sleep 0.5; }
+  for process in 1 2; do
+    ( api_init || exit; limit_login racer ) &
+  done
+  wait
+  builtin printf '__race logins=%s ledger=%s\n' "$(backoff_logins)" "$(limit_ledger)"
+}
+
+# Argument: the item that is not usable. Directories make each write fail, also for root.
+limit_fallback_probe() {
+  limit_prepare 1000 997 998 999 1000
+  case "$1" in
+    lock) mkdir "$LOGIN_LIMIT_DIR/login.lock" ;;
+    ledger) rm -f "$LOGIN_LIMIT_DIR/logins"; mkdir "$LOGIN_LIMIT_DIR/logins" ;;
+    directory) rm -rf "$LOGIN_LIMIT_DIR"; : > "$LOGIN_LIMIT_DIR" ;;
+    flock)
+      # shellcheck disable=SC2329 # The slot check calls this stub.
+      flock() { return 127; }
+      ;;
+    held)
+      (
+        exec 9> "$LOGIN_LIMIT_DIR/login.lock"
+        command flock 9
+        : > "$BATS_TEST_TMPDIR/held"
+        exec sleep 20
+      ) 3>&- &
+      while [[ ! -e "$BATS_TEST_TMPDIR/held" ]]; do command sleep 0.02; done
+      ;;
+  esac
+  api_init || return
+  AUTH_MODE=rate-limited
+  limit_login first
+  limit_login delayed
+  backoff_time 1010
+  AUTH_MODE=success
+  limit_login second
+  api_cleanup
+}
+
+# The virtual clock moves only through the sleeps of the retry loop.
+limit_ready_probe() {
+  limit_prepare 1030 1000 1010 1020 1030
+  api_init || return
+  # shellcheck disable=SC2329 # api_auth_until_ready calls this stub.
+  sleep() { local at; at=$(< "$BACKOFF_NOW_FILE"); builtin printf '__sleep %s\n' "$1"; backoff_time "$(( at + $1 ))"; }
+  api_auth_until_ready
+  builtin printf '__ready at=%s logins=%s\n' "$(< "$BACKOFF_NOW_FILE")" "$(backoff_logins)"
+}
+
+limit_reauth_probe() {
+  limit_prepare 1000
+  api_init || return
+  api_auth || return
+  # shellcheck disable=SC2329 # The retry wrapper calls these stubs.
+  sleep() { :; }
+  # shellcheck disable=SC2329
+  curl() {
+    if [[ "$*" == */api/auth/login* ]]; then command curl "$@"; return; fi
+    builtin printf 401
+  }
+  limit_prepare 1100 1070 1080 1090 1100
+  api_get_with_retry /cameras/cam1 1 0 || true
+  builtin printf '__denied logins=%s endpoints=%s\n' "$(backoff_logins)" "$_AUTH_DENIED"
+  backoff_time 1131
+  api_get_with_retry /cameras/cam1 1 0 || true
+  builtin printf '__free logins=%s\n' "$(backoff_logins)"
+}
+
+limit_clock_back_probe() {
+  limit_prepare 1000 5000 5001 5002 5003
+  api_init || return
+  limit_login clock_back
+}
+
+# Six processes have the same session age, so their hourly renewals start together.
+limit_renewal_probe() {
+  local at process
+  limit_prepare 1000
+  auth_init || return
+  api_auth || return
+  api_save_session
+  for at in 4600 4660 4661; do
+    backoff_time "$at"
+    for process in 1 2 3 4 5 6; do
+      [[ ! -e "$BATS_TEST_TMPDIR/renewed-$process" ]] || continue
+      ( api_init && api_use_session >/dev/null || exit
+        api_ensure_auth >/dev/null && : > "$BATS_TEST_TMPDIR/renewed-$process" ) || true
+    done
+    builtin printf '__renewal at=%s logins=%s\n' "$at" "$(backoff_logins)"
+  done
+}
+
+# A camera process starts with the copy, gets 401, and renews only its own session.
+limit_copy_probe() {
+  local main_cookie main_headers
+  limit_prepare 1000
+  auth_init || return
+  api_auth || return
+  main_cookie=$_COOKIE_TEMP main_headers=$_AUTH_HEADERS_TEMP
+  api_save_session
+  (
+    umask 000
+    api_init && api_use_session || exit
+    [[ "$_COOKIE_TEMP" != "$main_cookie" && "$_AUTH_HEADERS_TEMP" != "$main_headers" ]] || exit
+    builtin printf '__modes=%s\n' "$(stat -c %a "$_COOKIE_TEMP" "$_AUTH_HEADERS_TEMP" | paste -sd,)"
+    backoff_report copy
+    # shellcheck disable=SC2329 # The retry wrapper calls this stub.
+    sleep() { :; }
+    # shellcheck disable=SC2329
+    curl() {
+      if [[ "$*" == */api/auth/login* ]]; then command curl "$@"; return; fi
+      builtin printf 401
+    }
+    backoff_second_session
+    backoff_time 1059
+    api_get_with_retry /cameras/cam1 1 0 || true
+    builtin printf '__fresh logins=%s\n' "$(backoff_logins)"
+    backoff_time 1060
+    api_get_with_retry /cameras/cam1 1 0 || true
+    unset -f curl
+    backoff_report renewed
+  )
+  backoff_report main
+}
+
+# Argument: the fault in the session of the main process.
+limit_bad_copy_probe() {
+  limit_prepare 1000
+  auth_init || return
+  api_auth || return
+  case "$1" in
+    no-cookie-file) rm -f "$_COOKIE_TEMP" ;;
+    no-header-file) rm -f "$_AUTH_HEADERS_TEMP" ;;
+    no-cookie) builtin printf '# Netscape HTTP Cookie File\n\n' > "$_COOKIE_TEMP" ;;
+    half-headers) builtin printf 'TOKEN: sample-session-one\n' > "$_AUTH_HEADERS_TEMP" ;;
+  esac
+  api_save_session
+  ( api_init || exit
+    api_use_session && exit
+    backoff_report "unused"
+    api_auth_until_ready
+    backoff_report "$1" )
+}
+
+limit_discover_probe() {
+  local now
+  now=$(command date +%s)
+  mkdir -p "$LOGIN_LIMIT_DIR"
+  builtin printf '%s\n' "$now" "$now" "$now" "$now" > "$LOGIN_LIMIT_DIR/logins"
+  "$AUTH_REAL_JQ" -n '{nvr_address:"https://example.invalid",username:"u",password:"p"}' > "$CONFIG_FILE"
+  CONFIG_FILE="$CONFIG_FILE" bash "$BATS_TEST_DIRNAME/../discover.sh"
+}

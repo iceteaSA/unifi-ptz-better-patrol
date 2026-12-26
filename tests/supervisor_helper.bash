@@ -15,7 +15,7 @@ supervisor_probe() {
   jq -n --argjson extra "$config" '
     {nvr_address: "https://nvr.invalid", username: "u", password: "p", defaults: {}} + $extra
   ' > "$SUP_DIR/config.json"
-  env "$@" CONFIG_FILE="$SUP_DIR/config.json" BASH_ENV="$BATS_TEST_DIRNAME/fixtures/supervisor-env" \
+  env LOGIN_LIMIT_DIR="$SUP_DIR/run" "$@" CONFIG_FILE="$SUP_DIR/config.json" BASH_ENV="$BATS_TEST_DIRNAME/fixtures/supervisor-env" \
     bash "$BATS_TEST_DIRNAME/../ptz-patrol.sh"
 }
 

@@ -6,6 +6,8 @@ source "$BATS_TEST_DIRNAME/../api.sh"
 auth_prepare() {
   export AUTH_AUDIT_DIR="$BATS_TEST_TMPDIR/audit" AUTH_REAL_JQ AUTH_MODE=success
   export AUTH_TOKEN AUTH_CSRF
+  # Keep the shared login ledger of each test out of /run.
+  export LOGIN_LIMIT_DIR="$BATS_TEST_TMPDIR/login-limit"
   printf -v AUTH_TOKEN '%s' sample-session-one
   printf -v AUTH_CSRF '%s' sample-csrf-one
   AUTH_REAL_JQ=$(command -v jq)
@@ -29,6 +31,8 @@ auth_init() {
   local before
   before=$(umask)
   umask 000
+  # Each probe is a new host, because one test can run many probes in one second.
+  rm -rf "$LOGIN_LIMIT_DIR"
   api_init || return
   umask "$before"
 }
