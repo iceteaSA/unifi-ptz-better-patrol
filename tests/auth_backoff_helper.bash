@@ -296,3 +296,20 @@ backoff_corrected_probe() {
   done
   builtin printf '__corrected logins=%s\n' "$(backoff_logins)"
 }
+
+backoff_fresh_login_probe() {
+  local at
+  backoff_prepare || return
+  # shellcheck disable=SC2329 # The retry wrapper calls these stubs.
+  sleep() { :; }
+  # shellcheck disable=SC2329
+  curl() {
+    if [[ "$*" == */api/auth/login* ]]; then command curl "$@"; return; fi
+    builtin printf 401
+  }
+  for at in 1000 1059 1060; do
+    backoff_time "$at"
+    api_get_with_retry /cameras/cam1 1 0 || true
+    builtin printf '__fresh_at=%s logins=%s\n' "$at" "$(backoff_logins)"
+  done
+}

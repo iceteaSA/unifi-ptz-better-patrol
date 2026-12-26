@@ -155,3 +155,11 @@ setup() { auth_prepare; }
   run _api_jar_has_cookie "$jar"
   [ "$status" -eq 1 ]
 }
+
+@test "a login less than 60 seconds old blocks the first login for an endpoint" {
+  run backoff_fresh_login_probe
+  [ "$status" -eq 0 ]
+  [[ "$output" == *'__fresh_at=1000 logins=1'* ]]
+  [[ "$output" == *'__fresh_at=1059 logins=1'* ]]
+  [[ "$output" == *'__fresh_at=1060 logins=2'* ]]
+}
