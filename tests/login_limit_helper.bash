@@ -398,3 +398,28 @@ limit_failed_setup_probe() {
   jq() { return 5; }
   limit_login setup
 }
+
+# Argument: the content of the uptime file, or missing.
+limit_bad_uptime_probe() {
+  limit_prepare 1000 997 998 999 1000
+  UPTIME_FILE="$BATS_TEST_TMPDIR/uptime"
+  rm -f "$UPTIME_FILE"
+  [[ "$1" == missing ]] || builtin printf '%s' "$1" > "$UPTIME_FILE"
+  api_init || return
+  local rc=0
+  _api_login_slot || rc=$?
+  builtin printf '__slot rc=%s ledger=%s\n' "$rc" "$(limit_ledger)"
+  limit_login first
+  limit_login second
+}
+
+limit_directory_probe() {
+  LOGIN_LIMIT_DIR="$BATS_TEST_TMPDIR/new-run/ptz-patrol"
+  local mask
+  for mask in 000 077; do
+    rm -rf "$BATS_TEST_TMPDIR/new-run"
+    ( umask "$mask"; _api_login_slot )
+    builtin printf '__umask=%s modes=%s\n' "$mask" \
+      "$(stat -c %a "${LOGIN_LIMIT_DIR%/*}" "$LOGIN_LIMIT_DIR" | paste -sd,)"
+  done
+}

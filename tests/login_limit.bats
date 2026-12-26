@@ -154,3 +154,24 @@ count_lines() {
   [ "$status" -eq 0 ]
   [[ "$output" == *'__setup rc=1 wait=0 delay=10 logins=0 ledger='$'\n'* || "$output" == *'__setup rc=1 wait=0 delay=10 logins=0 ledger=' ]]
 }
+
+@test "an uptime that is not readable or not a number gives the fallback and no slot" {
+  local value
+  for value in missing '' $'\n' $'abc 5\n' $'-5.0 1\n' $'12x.0 1\n' $'.5 1\n' $'007.0 1\n'; do
+    rm -rf "$AUTH_AUDIT_DIR"
+    mkdir -p "$AUTH_AUDIT_DIR"
+    run limit_bad_uptime_probe "$value"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *'__slot rc=2 ledger=997 998 999 1000'$'\n'* ]]
+    [[ "$output" == *'__second rc=0 wait=0 delay=0 logins=2 ledger=997 998 999 1000'* ]]
+    count_lines 'Cannot use the shared login limit'
+    [ "$LINES_FOUND" -eq 1 ]
+  done
+}
+
+@test "the directory of the shared limit has mode 0755 for each umask" {
+  run limit_directory_probe
+  [ "$status" -eq 0 ]
+  [[ "$output" == *'__umask=000 modes=755,755'* ]]
+  [[ "$output" == *'__umask=077 modes=755,755'* ]]
+}
