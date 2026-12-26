@@ -292,3 +292,26 @@ limit_quiet_fallback_probe() {
   api_cleanup
   [[ ! -e "$_COOKIE_TEMP.nolimit" ]] || builtin printf '__left\n'
 }
+
+# Argument: the step that fails (write or move). Then a healthy process logs in.
+limit_failed_write_probe() {
+  local fails=$1
+  limit_prepare 1000 990 991 992
+  api_init || return
+  (
+    local rc=0
+    if [[ "$fails" == write ]]; then
+      # With this limit, each write to a file fails, also for root.
+      trap '' XFSZ
+      ulimit -f 0
+    else
+      # shellcheck disable=SC2329 # The ledger write calls this stub.
+      mv() { return 1; }
+    fi
+    _api_login_slot || rc=$?
+    builtin printf '__failed rc=%s ledger=%s\n' "$rc" "$(limit_ledger)"
+  )
+  limit_login healthy
+  ( api_init || exit; limit_login fifth )
+  builtin printf '__files=%s|\n' "$(cd "$LOGIN_LIMIT_DIR" && builtin printf '%s ' .[!.]* *)"
+}

@@ -107,3 +107,18 @@ count_lines() {
   [[ "$output" == *'__quiet logins=3'* ]]
   [[ "$output" != *'__captured'* && "$output" != *'__left'* ]]
 }
+
+@test "a failed ledger write or move keeps the old requests" {
+  local step
+  for step in write move; do
+    rm -rf "$AUTH_AUDIT_DIR" "$LOGIN_LIMIT_DIR"
+    mkdir -p "$AUTH_AUDIT_DIR"
+    run limit_failed_write_probe "$step"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *'__failed rc=2 ledger=990 991 992'$'\n'* ]]
+    [[ "$output" == *'__healthy rc=0 wait=0 delay=0 logins=1 ledger=990 991 992 1000'* ]]
+    [[ "$output" == *'__fifth rc=1 wait=51 delay=0 logins=1 '* ]]
+    # Only the lock and the ledger stay in the directory.
+    [[ "$output" == *'__files=.[!.]* login.lock logins |'* ]]
+  done
+}

@@ -250,6 +250,7 @@ _api_login_ledger() {
   local ledger="$LOGIN_LIMIT_DIR/logins" now time
   local -a times=() used=()
   if [[ -e "$ledger" ]]; then
+    [[ -f "$ledger" ]] || return 2
     { mapfile -t times < "$ledger"; } 2>/dev/null || return 2
   fi
   { read -r now _ < "$UPTIME_FILE"; } 2>/dev/null || return 2
@@ -265,7 +266,11 @@ _api_login_ledger() {
     _LOGIN_SLOT_WAIT=$(( ${used[-LOGIN_LIMIT]} + LOGIN_LIMIT_SECONDS + 1 - now ))
     return 1
   fi
-  { printf '%s\n' "${used[@]}" "$now" > "$ledger"; } 2>/dev/null || return 2
+  # The rename keeps the old requests if the write fails, for example on a full disk.
+  if ! { printf '%s\n' "${used[@]}" "$now" > "$ledger.tmp" && mv -f "$ledger.tmp" "$ledger"; } 2>/dev/null; then
+    rm -f "$ledger.tmp" 2>/dev/null
+    return 2
+  fi
 }
 
 # Write the warning one time for each process. Callers can discard the output of a
