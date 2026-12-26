@@ -137,7 +137,7 @@ Edit `/data/ptz-patrol/config.json`:
 | `username` | `api-user` | Local admin username |
 | `password` | `changeme` | Local admin password |
 | `reauth_seconds` | `3600` | Token refresh interval (seconds) |
-| `auto_discover` | `true` | Auto-discover PTZ cameras on startup |
+| `auto_discover` | `true` | Auto-discover PTZ cameras on startup. Patrol needs `true`. With `false`, the service does not patrol. |
 | `rediscovery_interval_seconds` | `600` | Re-discover cameras periodically (seconds); `0` to disable |
 | `log_level` | `info` | Log verbosity: `error`, `warn`, `info`, `debug` |
 | `status_webhook_url` | `""` | Optional HTTP or HTTPS URL for status posts. The URL is a secret. |
@@ -158,7 +158,7 @@ Edit `/data/ptz-patrol/config.json`:
 
 ### Per-Camera Overrides
 
-Activity holds check the camera at 5-second intervals. Smart detection and tracking do not use the motion-only cap. Set `max_smart_wait` to `0` to remove the smart hold cap.
+Activity holds check the camera at 5-second intervals. Smart detection and tracking do not use the motion-only cap. Set `max_smart_wait` to `0` to remove the smart hold cap. When a cap ends a hold, patrol goes to the next preset, also if dynamic auto-tracking is off.
 
 Patrol checks the camera's `smartDetectZone` events after 60 seconds if the Protect `isSmartDetected` flag causes the hold. The query starts at the earlier of two times: one hour before the check or two minutes before the hold started. An event counts if it has no end time or ended in the last 30 seconds. The minimum interval between checks is 60 seconds. Patrol does not make this request for short holds or ordinary polls.
 
@@ -389,7 +389,7 @@ Set `auto_tracking_with_zoom` to `true` or `false` to change the camera setting 
 
 When enabled, the script will:
 1. Disable any existing auto-tracking on the camera at startup (clean slate)
-2. Enable auto-tracking once before the patrol loop begins — camera is always ready to track
+2. Enable auto-tracking once before the patrol loop begins — camera is always ready to track. If the request fails, patrol tries again at most once in 60 seconds
 3. If the camera tracks a target, patrol holds until detection clears, then advances to the **next** preset (not back to the one the camera tracked away from)
 4. PTZ drift detection is suppressed while tracking is enabled (camera movement from tracking is not external control)
 5. Disable auto-tracking on schedule pause (re-enable on resume) and shutdown
@@ -528,7 +528,7 @@ The tag uses the camera name from Protect. Cameras with the same name add the la
 
 ```log
 [2026-03-10 12:00:00] [ERROR] [api] Auth failed
-[2026-03-10 12:00:10] [WARN] [api] Auth attempt 1/5 failed — retrying in 10s
+[2026-03-10 12:00:10] [WARN] [api] Auth attempt 1 failed — retrying in 10s
 [2026-03-10 12:00:20] [INFO] [api] Authenticated
 [2026-03-10 12:00:20] [DEBUG] [api] GET /cameras returned HTTP 200 (attempt 1/3)
 [2026-03-10 12:00:20] [INFO] [Driveway #abc123] Patrol: presets=[0 4 2] dwell=30s settle=10s poll=5s hold=15s max_wait=300s max_smart_wait=1800s manual_hold=120s preset_dwell=4:45,2:15
@@ -617,11 +617,17 @@ The patrol hold checks these signals in priority order:
 
 ### Error Resilience
 
-- **API retry**: All HTTP calls retry up to 3 times with re-auth on 401/403
+- **API retry**: HTTP calls retry up to 3 times. A 401 or 403 reply causes a new login, with a limit
+- **Login limit**: If the last good login is less than 60 seconds old, a 401 or 403 reply causes no new login. If a new login does not correct an endpoint, the next login for that endpoint is after 600 seconds. Patrol logs this at most once a minute
 - **Exponential backoff**: After 3+ consecutive failures, backs off 10s->20s->40s->...->120s
 - **Per-camera restart**: If a patrol loop crashes, it restarts after 10 seconds
 - **No-preset backoff**: Cameras with fewer than 2 presets re-check every 5 minutes instead of spamming retries
-- **Auth retry on startup**: Retries up to 5 times with backoff (NVR may still be booting)
+- **Login delay**: After a failed login, patrol sends no login request for 10 seconds. The delay doubles after each failure to a maximum of 300 seconds. A good login resets it. Each camera process has its own delay
+- **Session renewal**: If a login fails, patrol continues to use the old session until a new login works
+- **Preset list**: Patrol reads the positions again each hour, and each minute while it has none. If a goto does not reach its target, patrol also reads them one time in an hour. If a reply has no usable position for a preset, patrol keeps the old position. A preset that you save at a new view then needs no restart. A new preset needs a restart
+- **Startup retry**: The login and the camera discovery have no attempt limit. Each delay starts at 10 seconds and doubles to a maximum of 300 seconds. After a power cut, patrol waits until Protect and the cameras are ready.
+- **Service restart**: The service exits with status 0 only for a requested stop. systemd starts it again 10 seconds after each other exit.
+- **Configuration errors**: The service checks `config.json` before the first login. If it cannot patrol with the values, it logs the cause and waits 300 seconds before it exits. If all cameras are off and `rediscovery_interval_seconds` is `0`, the service stays idle until the next restart
 - **Camera disconnect handling**: Treats disconnected cameras as "active" (fail-safe hold)
 - **Process isolation**: Each camera has its own cookie jar and auth token (no shared state)
 
@@ -712,6 +718,32 @@ Key operational signals:
 [2026-03-10 13:00:00] [INFO] [main] Sending cameras to home position...
 [2026-03-10 13:00:01] [INFO] [main] Shutdown complete
 ```
+
+### Last Good Move
+
+Patrol writes one file for each camera, so that a watch outside of the service can find a camera that does not move:
+
+```text
+/run/ptz-patrol/last-good-move/<camera_id>
+```
+
+The file has one line:
+
+```text
+1799128800 2027-01-05T06:00:00Z slot=4 confirmed=position camera=Front Door
+```
+
+| Field | Description |
+|-------|-------------|
+| First | Time of the move in seconds since 1970 |
+| Second | The same time in UTC |
+| `slot` | Preset slot of the move |
+| `confirmed` | `position`: two reads, one after the other, found the camera at the preset. `http`: Protect accepted the goto, but the preset has no position data. |
+| `camera` | Camera name. It is the last field and can contain spaces. |
+
+If the newest time is older than N minutes, there was no confirmed move in N minutes. Set N to more than the longest hold that you permit. Activity holds (`max_smart_wait`), manual control, and schedule pauses also stop the moves. Home visits do not change the file.
+
+Patrol replaces the file with a rename, so a reader does not see a partial line. Ignore names that start with a period. The recorder clears `/run` at each start, so a missing file means that there was no confirmed move after the start. If patrol cannot write the file, it continues and logs one warning in an hour.
 
 View logs with:
 ```bash

@@ -17,11 +17,12 @@ declare -A _CAMERA_NAMES=()
 _STATUS_VERSION=""
 _SHUTTING_DOWN=0
 
+# Argument: process exit status. Only a requested stop can use 0.
 shutdown() {
   # Guard against re-entrancy (EXIT fires again after exit 0)
   (( _SHUTTING_DOWN )) && return
   _SHUTTING_DOWN=1
-  local pid cam_id
+  local pid cam_id exit_status=${1:-0}
 
   log "main" "info" "Shutdown requested — stopping all patrols"
   for pid in "${_CHILD_PIDS[@]}"; do
@@ -71,14 +72,22 @@ shutdown() {
 
   log "main" "info" "Shutdown complete"
   api_cleanup
-  exit 0
+  exit "$exit_status"
 }
 
 # ---------------------------------------------------------------------------
 # Main: init, discover, launch
 # ---------------------------------------------------------------------------
 
-api_init
+# systemd starts this service again after each exit. The wait keeps the restart
+# rate low while the configuration cannot work.
+exit_slowly() {
+  log "main" "error" "$1 — waiting 300s before exit"
+  sleep 300
+  exit 1
+}
+
+api_init || exit_slowly "Cannot initialize"
 _STATUS_VERSION=$(get_install_version)
 
 # The first upgrade from an older version runs the older installer, which does
@@ -88,40 +97,48 @@ chmod go-rwx "$CONFIG_FILE" 2>/dev/null || true
 
 # Set traps AFTER api_init (which sets its own EXIT trap for cleanup).
 # This overrides api_cleanup on EXIT so shutdown() handles everything.
-trap shutdown SIGTERM SIGINT EXIT
+trap 'shutdown 0' SIGTERM SIGINT
+# No normal path reaches the end of this script. An EXIT status of 0 means that
+# all camera processes ended, so report a failure and let systemd start again.
+trap 'exit_rc=$?; shutdown "$(( exit_rc > 0 ? exit_rc : 1 ))"' EXIT
 
-# Auth with retry (NVR may still be booting after firmware update)
-if ! api_auth_with_retry 5 10; then
-  log "main" "error" "Could not authenticate with NVR — exiting"
-  exit 1
-fi
-
-auto_discover=$(cfg '.auto_discover // true')
+# Check the local configuration before the first login. A value that stops the
+# script later would cause one login for each restart.
+auto_discover=$(cfg 'if .auto_discover == null then true else .auto_discover end') || auto_discover=""
 if [[ "$auto_discover" != "true" ]]; then
-  log "main" "error" "auto_discover is disabled — enable it in config.json to use patrol"
-  exit 1
+  exit_slowly "auto_discover is disabled, enable it in config.json to use patrol"
 fi
+config_valid=$(cfg '
+  (.defaults | type == "object")
+  and ((.camera_overrides // {}) | type == "object" and all(.[]; . == null or . == false or type == "object"))
+  and ((.reauth_seconds // 3600) | tostring | test("^[0-9]+$"))
+  and ((.rediscovery_interval_seconds // 600) | tostring | test("^-?[0-9]+$"))
+') || config_valid=false
+if [[ "$config_valid" != "true" ]]; then
+  exit_slowly "Invalid defaults, camera_overrides, reauth_seconds, or rediscovery_interval_seconds in config.json"
+fi
+
+_patrol_prepare_good_moves
+
+api_auth_until_ready
 
 log "main" "info" "ptz-patrol $_STATUS_VERSION starting"
 log "main" "info" "Discovering PTZ cameras..."
 discovery_attempts=0
-discovery_max=10
-discovery_delay=15
+discovery_delay=10
 cameras="[]"
 count=0
 
-while (( count == 0 && discovery_attempts < discovery_max )); do
+# No attempt limit: cameras can connect hours after the recorder starts.
+while (( count == 0 )); do
   discovery_attempts=$(( discovery_attempts + 1 ))
   cameras=$(discover_ptz_cameras) || cameras="[]"
   count=$(echo "$cameras" | jq 'length' 2>/dev/null) || count=0
 
   if (( count == 0 )); then
-    if (( discovery_attempts >= discovery_max )); then
-      log "main" "error" "No PTZ cameras found after $discovery_max attempts — exiting"
-      exit 1
-    fi
-    log "main" "warn" "No PTZ cameras found (attempt $discovery_attempts/$discovery_max) — retrying in ${discovery_delay}s"
+    log "main" "warn" "No PTZ cameras found (attempt $discovery_attempts) — retrying in ${discovery_delay}s"
     sleep "$discovery_delay"
+    discovery_delay=$(( discovery_delay * 2 > 300 ? 300 : discovery_delay * 2 ))
   fi
 done
 
@@ -222,10 +239,7 @@ launch_patrol_for_camera() {
   (
     # Fresh init for this subprocess (own cookie jar, own auth token)
     api_init
-    api_auth_with_retry 5 10 || {
-      log "$cam_name" "error" "Could not authenticate — patrol not started"
-      exit 1
-    }
+    api_auth_until_ready
 
     while true; do
       rc=0
@@ -240,7 +254,8 @@ launch_patrol_for_camera() {
         log "$cam_name" "warn" "Patrol loop exited — restarting in 10s"
         sleep 10
       fi
-      api_ensure_auth
+      # A failed login must not end this process. patrol_camera tries again.
+      api_ensure_auth || true
     done
   ) &
   _CHILD_PIDS+=("$!")
@@ -291,7 +306,9 @@ if (( rediscovery_interval > 0 )); then
     done
     _CHILD_PIDS=("${_LIVE_PIDS[@]}")
 
-    api_ensure_auth
+    # Protect can still accept the old session after a failed login. Discovery
+    # must also run then, because it starts dead camera processes again.
+    api_ensure_auth || true
 
     log "main" "debug" "Re-discovering PTZ cameras..."
     new_cameras=$(discover_ptz_cameras) || continue
@@ -302,6 +319,12 @@ if (( rediscovery_interval > 0 )); then
     done
   done
 else
+  if (( ${#_CHILD_PIDS[@]} == 0 )); then
+    # An exit would only cause a restart and one more login each time.
+    log "main" "warn" "No camera to patrol and re-discovery is off — idle until the next service restart"
+    while true; do sleep 300; done
+  fi
   # No re-discovery — just wait for children (shutdown trap handles SIGTERM)
   wait
+  exit_slowly "All camera processes ended"
 fi

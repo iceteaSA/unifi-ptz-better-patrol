@@ -35,12 +35,12 @@ setup() { auth_prepare; }
   [[ "$output" == *'__rewritten'* ]]
 }
 
-@test "failed empty or incomplete reauth cannot reuse prior token headers" {
+@test "failed empty or incomplete reauth keeps the complete prior token headers" {
   local mode
   for mode in failure empty transfer no-csrf; do
     run auth_probe "$mode"
     [ "$status" -eq 0 ]
-    [[ "$output" == *'__failure-cleared'* ]]
+    [[ "$output" == *'__session-kept'* ]]
   done
 }
 
@@ -72,11 +72,11 @@ setup() { auth_prepare; }
   [[ "$output" != *'(HTTP '* ]]
 }
 
-@test "rate-limited login identifies HTTP 429 and clears the old session" {
+@test "rate-limited login identifies HTTP 429 and keeps the old session" {
   run auth_probe rate-limited
   [ "$status" -eq 0 ]
   [[ "$output" == *'Auth failed — login rate-limited (HTTP 429)'* ]]
-  [[ "$output" == *'__failure-cleared'* ]]
+  [[ "$output" == *'__session-kept'* ]]
   [[ "$output" != *'no device token'* && "$output" != *'sample-reply-private'* && "$output" != *'sample-cookie-private'* ]]
 }
 

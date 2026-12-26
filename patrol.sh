@@ -5,6 +5,54 @@ SCRIPT_DIR="${SCRIPT_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
 source "$SCRIPT_DIR/api.sh"
 source "$SCRIPT_DIR/discover.sh"
 
+# One file for each camera, for a watch outside of this service.
+GOOD_MOVE_DIR="${GOOD_MOVE_DIR:-/run/ptz-patrol/last-good-move}"
+_GOOD_MOVE_WARNED_AT=0
+
+# ---------------------------------------------------------------------------
+# Last good move
+# ---------------------------------------------------------------------------
+
+# Make the directory and remove temp files from an interrupted write. Keep the
+# camera files: their old times tell the watch how long a camera did not move.
+_patrol_prepare_good_moves() {
+  if ! ( umask 022; mkdir -p "$GOOD_MOVE_DIR" && chmod 0755 "$GOOD_MOVE_DIR" ) 2>/dev/null; then
+    log "main" "warn" "Cannot create the last-good-move directory $GOOD_MOVE_DIR — patrol continues without it"
+    return 0
+  fi
+  rm -f "$GOOD_MOVE_DIR"/.tmp-* 2>/dev/null || true
+}
+
+# TZ is local to this function, because log times use the zone of the recorder.
+_patrol_utc_time() {
+  local -x TZ=UTC0
+  printf -v "$1" '%(%Y-%m-%dT%H:%M:%SZ)T' "$2"
+}
+
+# Arguments: slot confirmed (position|http). Reads cam_id and cam_name from the
+# caller. Always returns 0: a write failure must not change the patrol.
+_patrol_record_good_move() {
+  local slot=$1 confirmed=$2 now utc name temp
+  printf -v now '%(%s)T' -1
+  _patrol_utc_time utc "$now"
+  name=${cam_name//[[:cntrl:]]/ }
+  # The id comes from Protect and becomes a file name.
+  if [[ "$cam_id" =~ ^[A-Za-z0-9_-]+$ ]] && (
+    umask 022
+    temp="$GOOD_MOVE_DIR/.tmp-$cam_id"
+    # exec keeps this to one new process. The rename hides partial content.
+    printf '%s %s slot=%s confirmed=%s camera=%s\n' "$now" "$utc" "$slot" "$confirmed" "$name" > "$temp" &&
+      exec mv -f "$temp" "$GOOD_MOVE_DIR/$cam_id"
+  ) 2>/dev/null; then
+    return 0
+  fi
+  if (( _GOOD_MOVE_WARNED_AT == 0 || now - _GOOD_MOVE_WARNED_AT >= 3600 || now < _GOOD_MOVE_WARNED_AT )); then
+    _GOOD_MOVE_WARNED_AT=$now
+    log "$cam_name" "warn" "Cannot write the last good move to $GOOD_MOVE_DIR — patrol continues"
+  fi
+  return 0
+}
+
 # ---------------------------------------------------------------------------
 # Manual control detection
 # ---------------------------------------------------------------------------
@@ -340,6 +388,63 @@ _patrol_reissue_failed_goto() {
 }
 
 # ---------------------------------------------------------------------------
+# Preset list
+# ---------------------------------------------------------------------------
+
+# Read the preset list again. Reads/writes these caller-scope variables directly:
+#   cam_id cam_name preset_positions preset_read_at
+# Returns 0 only if a position changed. A slot keeps its old position if the reply
+# omits it or has no usable coordinates. Without a target, patrol would not find a
+# missed goto. A failed read gives an empty list, so it changes nothing.
+_patrol_refresh_presets() {
+  local fresh merged
+  printf -v preset_read_at '%(%s)T' -1
+  fresh=$(api_get_preset_positions "$cam_id")
+  if [[ "$fresh" != \[* || "$fresh" == '[]' || "$fresh" == "$preset_positions" ]]; then
+    return 1
+  fi
+  merged=$(jq -nc --slurpfile old <(printf '%s' "$preset_positions") --slurpfile new <(printf '%s' "$fresh") '
+    def usable: [.pan, .tilt, .zoom] | all(.[]; type == "number" and . >= 0);
+    $old[0] as $old | $new[0] as $new
+    | [$old[] as $o | first($new[] | select(.slot == $o.slot and usable)) // $o]
+      + [$new[] | select(.slot as $slot | all($old[]; .slot != $slot))]
+    | if . == $old then empty else . end
+  ' 2>/dev/null) || return 1
+  [[ -n "$merged" ]] || return 1
+  preset_positions=$merged
+  log "$cam_name" "info" "Preset list changed in Protect — using the new positions"
+}
+
+# Use the cached position of the last goto, if it is not the current target.
+# Reads/writes the caller-scope variables of _patrol_refresh_missed_target.
+# Returns 0 only if the target changed.
+_patrol_adopt_cached_target() {
+  local new_pan new_tilt new_zoom
+  IFS=$'\t' read -r new_pan new_tilt new_zoom <<< "$(get_preset_ptz "$preset_positions" "$last_commanded_slot")"
+  if [[ "$new_pan/$new_tilt/$new_zoom" == "$expected_pan/$expected_tilt/$expected_zoom" ]]; then
+    return 1
+  fi
+  expected_pan=$new_pan; expected_tilt=$new_tilt; expected_zoom=$new_zoom
+}
+
+# A missed target can mean that a person saved the preset at a different view.
+# Permit one such read in an hour, because most missed gotos have other causes.
+# Also reads/writes these caller-scope variables directly:
+#   last_commanded_slot expected_pan expected_tilt expected_zoom preset_extra_at
+# Returns 0 only if the target of the last goto changed.
+_patrol_refresh_missed_target() {
+  local now
+  (( last_commanded_slot >= 0 )) || return 1
+  # The hourly read can occur between a goto and its first position check.
+  if _patrol_adopt_cached_target; then return 0; fi
+  printf -v now '%(%s)T' -1
+  (( now - preset_extra_at >= 3600 )) || return 1
+  preset_extra_at=$now
+  _patrol_refresh_presets || return 1
+  _patrol_adopt_cached_target
+}
+
+# ---------------------------------------------------------------------------
 # Schedule
 # ---------------------------------------------------------------------------
 
@@ -542,6 +647,23 @@ set_auto_tracking() {
   else
     log "$cam_name" "warn" "Failed to set auto-tracking (HTTP ${code:-timeout})"
     return 1
+  fi
+}
+
+# Try a failed enable request again, at most once in 60 seconds.
+# Argument: current time. Reads/writes these caller-scope variables directly:
+#   dyn_tracking tracking_enabled tracking_attempt_at tracking_types_json
+#   tracking_with_zoom cam_id cam_name and the sched_* window
+_patrol_retry_auto_tracking() {
+  local now=$1
+  [[ "$dyn_tracking" == "true" ]] || return 0
+  # An attempt time in the future means that the clock stepped back.
+  (( tracking_enabled == 0 && (now - tracking_attempt_at >= 60 || now < tracking_attempt_at) )) || return 0
+  tracking_attempt_at=$now
+  # A hold can continue after its schedule window ends.
+  is_within_schedule "$sched_start" "$sched_end" "$sched_days" "$sched_constrain_start_minute" "$sched_constrain_end_minute" || return 0
+  if set_auto_tracking "$cam_id" "$cam_name" "$tracking_types_json" "enabled" "$tracking_with_zoom"; then
+    tracking_enabled=1
   fi
 }
 
@@ -1483,7 +1605,8 @@ patrol_camera() {
 
   # Cache preset positions (pan/tilt/zoom in motor steps) for drift detection.
   # This JSON array is used by get_preset_ptz() to look up expected positions.
-  local preset_positions
+  local preset_positions preset_read_at preset_extra_at=-3600
+  printf -v preset_read_at '%(%s)T' -1
   preset_positions=$(api_get_preset_positions "$cam_id")
 
   local -a cue_camera_ids=() cue_slots=() cue_types=() cue_holds=() cue_cooldowns=() cue_names=() cue_until=() cue_zones=()
@@ -1531,6 +1654,9 @@ patrol_camera() {
   local idx=0
   # Fresh zero-cooldown events must not keep a path step in a repeat loop.
   local step_repeated=0
+  # Path index of the last normal goto. It differs from idx when the camera is
+  # not at the current step yet, for example at home between cycles.
+  local step_goto_idx=-1
   local last_goto_ts=0
   local expected_pan=-1
   local expected_tilt=-1
@@ -1547,15 +1673,16 @@ patrol_camera() {
   local hold_home_pan=-1 hold_home_tilt=-1 hold_home_zoom=-1 hold_home_streak=0
   local -a hold_previous_position=()
   local schedule_paused=0
-  local tracking_enabled=0
+  local tracking_enabled=0 tracking_attempt_at=0
   local unknown_hold_seconds=0
   local top_drift_attempts=0 top_drift_streak=0 top_previous_drift=0
   local top_drift_attempt_limit=3
   local startup_settle_pending=1
 
   # Enable auto-tracking once at patrol start (stays on permanently).
-  # Only disabled on schedule pause and shutdown.
+  # Only disabled on schedule pause and shutdown. The main loop retries a failure.
   if [[ "$dyn_tracking" == "true" ]]; then
+    printf -v tracking_attempt_at '%(%s)T' -1
     if set_auto_tracking "$cam_id" "$cam_name" "$tracking_types_json" "enabled" "$tracking_with_zoom"; then
       tracking_enabled=1
     fi
@@ -1606,6 +1733,7 @@ patrol_camera() {
       acquisition_streak=0
       # Re-enable auto-tracking after schedule pause
       if [[ "$dyn_tracking" == "true" ]] && (( tracking_enabled == 0 )); then
+        printf -v tracking_attempt_at '%(%s)T' -1
         if set_auto_tracking "$cam_id" "$cam_name" "$tracking_types_json" "enabled" "$tracking_with_zoom"; then
           tracking_enabled=1
         fi
@@ -1622,6 +1750,15 @@ patrol_camera() {
     fi
 
     local now; now=$(date +%s)
+
+    _patrol_retry_auto_tracking "$now"
+
+    # Without positions, patrol cannot find a missed goto or manual control.
+    local preset_max_age=3600
+    [[ "$preset_positions" != '[]' ]] || preset_max_age=60
+    if (( now - preset_read_at >= preset_max_age || now < preset_read_at )); then
+      _patrol_refresh_presets || true
+    fi
 
     # --- Check for external control (manual PTZ use) ---
     local hold_returned=0
@@ -1722,12 +1859,20 @@ patrol_camera() {
       local external_controlled=0
       is_externally_controlled "$cam_id" "$cam_name" "$settle_seconds" "$last_goto_ts" "$expected_pan" "$expected_tilt" "$expected_zoom" "$acquisition_state" "$acquisition_streak" "$goto_start"
       external_controlled=$?
+      if [[ "$acquisition_state" == acquiring && "$_LAST_ACQUISITION_STATE" == acquired ]]; then
+        _patrol_record_good_move "$last_commanded_slot" position
+      fi
       acquisition_state="$_LAST_ACQUISITION_STATE"
       acquisition_streak=$_LAST_ACQUISITION_STREAK
       if (( _LAST_AT_HOMEVIEW == 1 )); then
         expected_pan=-1; expected_tilt=-1; expected_zoom=-1
         acquisition_state="none"
         acquisition_streak=0
+      fi
+      if [[ "$acquisition_state" == acquiring ]] && (( external_controlled == 0 || _LAST_GOTO_FAILED == 1 )) && _patrol_refresh_missed_target; then
+        # The result used the old target. The next poll compares the new one.
+        external_controlled=1
+        _LAST_GOTO_FAILED=0
       fi
       if (( external_controlled == 0 )); then
         if (( top_drift_streak > 0 && _LAST_DRIFT_MAGNITUDE * 4 >= top_previous_drift * 3 )); then
@@ -1786,7 +1931,7 @@ patrol_camera() {
 
     # --- Hold while tracking/motion is active ---
     local slot="${presets[$idx]}"
-    local waited=0
+    local waited=0 hold_capped=0
     local hold_reason motion_only_seconds=0 hold_had_tracking=0
     local smart_misses=0 smart_check_at=0 smart_now smart_start activity_hold_started_at=0 unknown_info=""
     local nadir_home_known=0 nadir_decided=0 nadir_sample_at=0 nadir_pan=0 nadir_tilt=0 nadir_zoom=0
@@ -1818,9 +1963,11 @@ patrol_camera() {
         log "$cam_name" "info" "Tracking/motion active — holding ($hold_reason)"
       elif [[ "$hold_reason" == motion ]] && (( motion_only_seconds >= max_wait )); then
         log "$cam_name" "warn" "Max wait (${max_wait}s) hit on motion only — advancing anyway"
+        hold_capped=1
         break
       elif [[ "$hold_reason" == tracking || "$hold_reason" == smart ]] && (( max_smart_wait > 0 && waited >= max_smart_wait )); then
         log "$cam_name" "warn" "Max smart wait (${max_smart_wait}s) hit while $hold_reason active — advancing anyway"
+        hold_capped=1
         break
       fi
       if (( waited > 0 && waited % 300 == 0 )); then
@@ -1869,6 +2016,10 @@ patrol_camera() {
       fi
       waited=$((waited + 5))
       api_ensure_auth
+      # An uncapped hold can last for hours, so the main loop is not sufficient.
+      local tracking_now
+      printf -v tracking_now '%(%s)T' -1
+      _patrol_retry_auto_tracking "$tracking_now"
       if is_tracking "$cam_id" "$motion_hold" "$last_goto_ts" "$settle_seconds" "$top_state"; then
         activity_active=1
       else
@@ -1929,7 +2080,14 @@ patrol_camera() {
     fi
     # Dynamic auto-tracking: tracking may have moved the camera, so reset
     # expected position and advance to next preset (don't snap back).
-    if [[ "$dyn_tracking" == "true" ]] && (( tracking_enabled == 1 && waited > 0 && cue_resume == 0 && cue_pending < 0 )); then
+    # A capped hold also advances, or continuous activity keeps one slot forever.
+    local hold_advances=0
+    if [[ "$dyn_tracking" == "true" ]] && (( tracking_enabled == 1 )); then
+      hold_advances=1
+    elif (( hold_capped && step_goto_idx == idx )); then
+      hold_advances=1
+    fi
+    if (( hold_advances && waited > 0 && cue_resume == 0 && cue_pending < 0 )); then
       expected_pan=-1; expected_tilt=-1; expected_zoom=-1
       acquisition_state="acquiring"
       acquisition_streak=0
@@ -1975,6 +2133,8 @@ patrol_camera() {
       goto_skipped=1
     else
       cue_no_goto=0
+      # Set this also for a rejected goto, so that a capped hold tries the next slot.
+      (( cue_in_progress )) || step_goto_idx=$idx
       api_post_with_retry "/cameras/$cam_id/ptz/goto/$slot" 2 3 >/dev/null || true
       code="$_LAST_HTTP_CODE"
     fi
@@ -2011,6 +2171,10 @@ patrol_camera() {
           own_event_since=0
           own_event_capped=0
           log "$cam_name" "info" "→ Slot $slot [HTTP $code]"
+          # Without a position target, acquisition is not possible.
+          if (( expected_pan < 0 && expected_tilt < 0 && expected_zoom < 0 )); then
+            _patrol_record_good_move "$slot" http
+          fi
         fi
         last_commanded_slot=$slot
         status_slot=$slot
@@ -2107,12 +2271,19 @@ patrol_camera() {
         local external_controlled=0
         is_externally_controlled "$cam_id" "$cam_name" "$settle_seconds" "$last_goto_ts" "$expected_pan" "$expected_tilt" "$expected_zoom" "$acquisition_state" "$acquisition_streak" "$goto_start"
         external_controlled=$?
+        if [[ "$acquisition_state" == acquiring && "$_LAST_ACQUISITION_STATE" == acquired ]]; then
+          _patrol_record_good_move "$last_commanded_slot" position
+        fi
         acquisition_state="$_LAST_ACQUISITION_STATE"
         acquisition_streak=$_LAST_ACQUISITION_STREAK
         if (( _LAST_AT_HOMEVIEW == 1 )); then
           expected_pan=-1; expected_tilt=-1; expected_zoom=-1
           acquisition_state="none"
           acquisition_streak=0
+        fi
+        if [[ "$acquisition_state" == acquiring ]] && (( external_controlled == 0 || _LAST_GOTO_FAILED == 1 )) && _patrol_refresh_missed_target; then
+          external_controlled=1
+          _LAST_GOTO_FAILED=0
         fi
         if (( external_controlled == 0 )); then
           if (( dwell_drift_streak > 0 && _LAST_DRIFT_MAGNITUDE * 4 >= dwell_previous_drift * 3 )); then

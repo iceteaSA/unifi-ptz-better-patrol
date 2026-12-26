@@ -92,12 +92,13 @@ auth_probe() {
       [[ "$(< "$path")" == $'TOKEN: sample-session-two\nX-CSRF-Token: sample-csrf-two' ]] || return 1
       printf '__rewritten\n'
       ;;
-    failure|rate-limited|empty|transfer|no-csrf|malformed)
+    failure|rate-limited|empty|transfer|no-csrf|no-cookie|malformed)
       AUTH_MODE=$mode
       local rc=0
       api_auth || rc=$?
-      [[ "$rc" == 1 && -n "$path" && ! -s "$path" && -z "$_TOKEN" && -z "$_CSRF_TOKEN" ]] || return 1
-      printf '__failure-cleared\n'
+      [[ "$rc" == 1 && -n "$path" && "$_LAST_AUTH" == 0 ]] || return 1
+      [[ "$(< "$path")" == $'TOKEN: sample-session-one\nX-CSRF-Token: sample-csrf-one' ]] || return 1
+      printf '__session-kept\n'
       ;;
     cleanup)
       [[ -f "$path" ]] || return 1
