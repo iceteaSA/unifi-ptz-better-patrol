@@ -79,6 +79,7 @@ setup() { auth_prepare; }
   [[ "$output" == *'__due logins=3'* ]]
   [[ "$output" == *'__doubled logins=3'* ]]
   [[ "$output" == *'__recovered logins=4 stored=yes'* ]]
+  [[ "$output" == *'__shared_again logins=5'* ]]
 }
 
 @test "a failed cookie rename leaves no session instead of a mixed session" {

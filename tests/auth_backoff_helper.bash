@@ -195,6 +195,12 @@ backoff_unwritable_probe() {
   backoff_time 4630
   api_auth || return
   builtin printf '__recovered logins=%s stored=%s\n' "$(backoff_logins)" "$([[ -f "$_COOKIE_TEMP.wait" ]] && echo yes || echo no)"
+  # The parent must again see a delay that a command substitution stores.
+  AUTH_MODE=rate-limited
+  backoff_time 5000
+  ignored=$(api_auth) || true
+  api_auth || true
+  builtin printf '__shared_again logins=%s\n' "$(backoff_logins)"
 }
 
 # Argument: the file whose rename fails (headers or cookie).
