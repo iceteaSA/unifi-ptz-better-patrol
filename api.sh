@@ -25,6 +25,9 @@ _AUTH_DENIED=""
 _AUTH_UNSAVED=0
 _LOGIN_SLOT_WAIT=0
 _LOGIN_LIMIT_WARNED=0
+_SESSION_COOKIE=""
+_SESSION_HEADERS=""
+_SESSION_GOOD_AT=0
 _LAST_HTTP_CODE=0
 _LAST_CURL_RC=0
 _LAST_BODY=""
@@ -51,7 +54,7 @@ api_init() {
   fi
   # A child must not remove inherited parent files if it cannot initialize.
   _COOKIE_TEMP=""; _HEADERS_TEMP=""; _AUTH_HEADERS_TEMP=""; _BODY_TEMP=""
-  # A camera process must not use the login state of the main process.
+  # A camera process must not use the login delay of the main process.
   _API_OWNER_PID=$BASHPID
   _AUTH_NEXT=0; _AUTH_DELAY=0; _AUTH_GOOD_AT=0; _AUTH_LOG_AT=0; _AUTH_DENIED=""; _AUTH_UNSAVED=0
   trap 'api_cleanup' EXIT
@@ -450,6 +453,35 @@ api_auth_until_ready() {
     log "api" "warn" "Auth attempt $attempt failed — retrying in ${delay}s"
     sleep "$delay"
   done
+}
+
+# Keep the session of this process in memory for a camera process that starts
+# next. Files could change while the camera process copies them.
+api_save_session() {
+  _api_auth_read_state
+  _SESSION_GOOD_AT=$_AUTH_GOOD_AT
+  { _SESSION_COOKIE=$(< "$_COOKIE_TEMP"); } 2>/dev/null || _SESSION_COOKIE=""
+  { _SESSION_HEADERS=$(< "$_AUTH_HEADERS_TEMP"); } 2>/dev/null || _SESSION_HEADERS=""
+}
+
+# Start this process with the saved session, in its own files from api_init.
+# Returns 1 if the session is not complete, and then this process must log in.
+# _LAST_AUTH comes from the main process through the fork, so that the renewal
+# time applies to the age of the session.
+api_use_session() {
+  local headers=$'^TOKEN: [^[:space:]]+\nX-CSRF-Token: [^[:space:]]+$'
+  if [[ "$_SESSION_HEADERS" =~ $headers ]] &&
+      { printf '%s\n' "$_SESSION_COOKIE" > "$_COOKIE_TEMP"; } 2>/dev/null &&
+      _api_jar_has_cookie "$_COOKIE_TEMP" &&
+      { printf '%s\n' "$_SESSION_HEADERS" > "$_AUTH_HEADERS_TEMP"; } 2>/dev/null; then
+    _AUTH_GOOD_AT=$_SESSION_GOOD_AT
+    log "api" "info" "Started with a copy of the main session"
+    return 0
+  fi
+  # A session with only one of its parts must not stay.
+  { : > "$_COOKIE_TEMP"; : > "$_AUTH_HEADERS_TEMP"; } 2>/dev/null || true
+  log "api" "warn" "No usable copy of the main session — this process logs in"
+  return 1
 }
 
 api_ensure_auth() {

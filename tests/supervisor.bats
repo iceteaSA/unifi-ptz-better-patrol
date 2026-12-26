@@ -73,12 +73,36 @@ load supervisor_helper
 }
 
 @test "a camera process waits for its login and then patrols without a relaunch" {
-  run supervisor_probe '{}' SUP_CHILD_LOGIN_FAILS='1 2 3 4 5 6 7' SUP_STOP_ON='goto 0'
+  run supervisor_probe '{}' SUP_SESSION_LOST=1 SUP_CHILD_LOGIN_FAILS='1 2 3 4 5 6 7' SUP_STOP_ON='goto 0'
   assert_contains "$output" 'Auth attempt 7 failed'
   assert_not_contains "$output" 'will relaunch on next discovery'
   [ "$status" -eq 0 ]
   assert_contains "$(supervisor_trace)" $'child-login 8 ok'
   assert_contains "$(supervisor_trace)" 'goto 0'
+}
+
+@test "a start with five cameras sends one login request" {
+  run supervisor_probe '{"reauth_seconds":1000000}' SUP_CAMERAS=5 SUP_STOP_PATROLS=5 SUP_SLEEP_LIMIT=600
+  [ "$status" -eq 0 ]
+  assert_contains "$output" 'Found 5 PTZ camera(s)'
+  local trace rest=$output copies=0
+  trace=$(supervisor_trace)
+  assert_not_contains "$trace" 'limit'
+  while [[ "$rest" == *'Started with a copy of the main session'* ]]; do
+    rest=${rest#*Started with a copy of the main session}
+    copies=$(( copies + 1 ))
+  done
+  [ "$copies" -eq 5 ]
+  [ "$(grep -c 'login' <<< "$trace")" -eq 1 ]
+  assert_contains "$trace" 'main-login 1 ok'
+}
+
+@test "a camera process without a session copy logs in and patrols" {
+  run supervisor_probe '{"reauth_seconds":1000000}' SUP_SESSION_LOST=1 SUP_STOP_PATROLS=1 SUP_SLEEP_LIMIT=600
+  [ "$status" -eq 0 ]
+  assert_contains "$output" 'No usable copy of the main session — this process logs in'
+  [ "$(grep -c 'login' <<< "$(supervisor_trace)")" -eq 2 ]
+  assert_contains "$(supervisor_trace)" 'child-login 1 ok'
 }
 
 @test "a camera process survives a failed login between patrol restarts" {
