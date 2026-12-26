@@ -37,3 +37,10 @@ setup() { auth_prepare; }
     [[ "$output" == *"__$fault logins=2 headers=TOKEN: sample-session-one|X-CSRF-Token: sample-csrf-one cookie=jar-sample-session-one"* ]]
   done
 }
+
+@test "a main login in a command substitution starts the renewal period of all processes" {
+  run limit_subshell_session_probe
+  [ "$status" -eq 0 ]
+  [[ "$output" == *'__period logins=1'* ]]
+  [[ "$output" == *'__due logins=2'* ]]
+}

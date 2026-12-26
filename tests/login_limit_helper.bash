@@ -203,3 +203,26 @@ limit_discover_probe() {
   "$AUTH_REAL_JQ" -n '{nvr_address:"https://example.invalid",username:"u",password:"p"}' > "$CONFIG_FILE"
   CONFIG_FILE="$CONFIG_FILE" bash "$BATS_TEST_DIRNAME/../discover.sh"
 }
+
+# The only login of the main process runs in a command substitution.
+limit_subshell_session_probe() {
+  local ignored process
+  limit_prepare 1000
+  auth_init || return
+  ignored=$(api_auth) || return
+  [[ "$ignored" == *Authenticated* ]] || return
+  api_save_session
+  for process in 1 2 3 4 5; do
+    ( api_init && api_use_session >/dev/null || exit
+      backoff_time 1000
+      api_ensure_auth
+      backoff_time 4599
+      api_ensure_auth )
+  done
+  api_ensure_auth
+  builtin printf '__period logins=%s\n' "$(backoff_logins)"
+  ( api_init && api_use_session >/dev/null || exit
+    backoff_time 4600
+    api_ensure_auth )
+  builtin printf '__due logins=%s\n' "$(backoff_logins)"
+}

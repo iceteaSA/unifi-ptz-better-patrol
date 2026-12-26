@@ -97,6 +97,18 @@ load supervisor_helper
   assert_contains "$trace" 'main-login 1 ok'
 }
 
+@test "a login during discovery gives its time to the main and camera processes" {
+  # The list request at 2210 gets 401. The start login at 1000 is then older than reauth_seconds.
+  run supervisor_probe '{"reauth_seconds":1000,"rediscovery_interval_seconds":1}' SUP_CAMERAS=5 SUP_CAMERAS_LATE=9 \
+    SUP_LIST_401=9 SUP_STOP_PATROLS=5 SUP_SLEEP_LIMIT=600
+  [ "$status" -eq 0 ]
+  local trace
+  trace=$(supervisor_trace)
+  assert_contains "$trace" 'main-login 2 ok'
+  assert_not_contains "$trace" 'main-login 3'
+  assert_not_contains "$trace" 'child-login'
+}
+
 @test "a camera process without a session copy logs in and patrols" {
   run supervisor_probe '{"reauth_seconds":1000000}' SUP_SESSION_LOST=1 SUP_STOP_PATROLS=1 SUP_SLEEP_LIMIT=600
   [ "$status" -eq 0 ]

@@ -460,21 +460,23 @@ api_auth_until_ready() {
 api_save_session() {
   _api_auth_read_state
   _SESSION_GOOD_AT=$_AUTH_GOOD_AT
+  # A login in a command substitution cannot set _LAST_AUTH in this process.
+  # After a failed login, _LAST_AUTH must stay 0, so that this process tries again.
+  (( _AUTH_DELAY > 0 )) || _LAST_AUTH=$_AUTH_GOOD_AT
   { _SESSION_COOKIE=$(< "$_COOKIE_TEMP"); } 2>/dev/null || _SESSION_COOKIE=""
   { _SESSION_HEADERS=$(< "$_AUTH_HEADERS_TEMP"); } 2>/dev/null || _SESSION_HEADERS=""
 }
 
 # Start this process with the saved session, in its own files from api_init.
 # Returns 1 if the session is not complete, and then this process must log in.
-# _LAST_AUTH comes from the main process through the fork, so that the renewal
-# time applies to the age of the session.
+# The renewal time and the 60-second limit apply to the age of the session.
 api_use_session() {
   local headers=$'^TOKEN: [^[:space:]]+\nX-CSRF-Token: [^[:space:]]+$'
   if [[ "$_SESSION_HEADERS" =~ $headers ]] &&
       { printf '%s\n' "$_SESSION_COOKIE" > "$_COOKIE_TEMP"; } 2>/dev/null &&
       _api_jar_has_cookie "$_COOKIE_TEMP" &&
       { printf '%s\n' "$_SESSION_HEADERS" > "$_AUTH_HEADERS_TEMP"; } 2>/dev/null; then
-    _AUTH_GOOD_AT=$_SESSION_GOOD_AT
+    _AUTH_GOOD_AT=$_SESSION_GOOD_AT; _LAST_AUTH=$_SESSION_GOOD_AT
     log "api" "info" "Started with a copy of the main session"
     return 0
   fi

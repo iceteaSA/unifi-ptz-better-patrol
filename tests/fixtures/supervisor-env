@@ -5,6 +5,7 @@
 # SUP_CAMERAS is the number of cameras. SUP_STOP_PATROLS stops the service when
 # that number of cameras patrol. SUP_SESSION_LOST=1 removes the main session
 # after the first camera list, so camera processes have no session to copy.
+# SUP_LIST_401 is the number of the camera list request that gets HTTP 401.
 
 printf() {
   if [[ "${1:-}" == -v && "${3:-}" == '%(%s)T' ]]; then
@@ -105,6 +106,7 @@ curl() {
       sup_count cameras
       local state=CONNECTED
       (( SUP_COUNT > ${SUP_CAMERAS_LATE:-0} )) || state=DISCONNECTED
+      [[ "$SUP_COUNT" != "${SUP_LIST_401:-}" ]] || code=401
       builtin printf 'cameras %s %s\n' "$SUP_COUNT" "$state" >> "$SUP_DIR/trace"
       body="[{\"id\":\"cam1\",\"name\":\"Cam\",\"state\":\"$state\",\"featureFlags\":{\"isPtz\":true}}]"
       local number
