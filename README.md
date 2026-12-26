@@ -623,13 +623,14 @@ The patrol hold checks these signals in priority order:
 - **Per-camera restart**: If a patrol loop crashes, it restarts after 10 seconds
 - **No-preset backoff**: Cameras with fewer than 2 presets re-check every 5 minutes instead of spamming retries
 - **Login delay**: After a failed login, patrol sends no login request for 10 seconds. The delay doubles after each failure to a maximum of 300 seconds. A good login resets it. Each camera process has its own delay
+- **Start login and shared limit**: At a start, only the main process logs in. Each camera process starts with a private copy of that session. All patrol processes on the recorder together send a maximum of 4 login requests in 60 seconds. If no request is available, a process keeps its session and tries again. Other clients of the same Protect user can then also log in. In version 1.10.0, each process logged in at the start. On a recorder with five cameras (Protect 7.4), five logins in 2.8 seconds were satisfactory, and Protect rejected the sixth (HTTP 429). Patrol of that camera started 71 seconds late. If patrol cannot use the files of the limit in `/run/ptz-patrol/`, it logs a warning. Then only the login delay of each process applies
 - **Session renewal**: If a login fails, patrol continues to use the old session until a new login works
 - **Preset list**: Patrol reads the positions again each hour, and each minute while it has none. If a goto does not reach its target, patrol also reads them one time in an hour. If a reply has no usable position for a preset, patrol keeps the old position. A preset that you save at a new view then needs no restart. A new preset needs a restart
 - **Startup retry**: The login and the camera discovery have no attempt limit. Each delay starts at 10 seconds and doubles to a maximum of 300 seconds. After a power cut, patrol waits until Protect and the cameras are ready.
 - **Service restart**: The service exits with status 0 only for a requested stop. systemd starts it again 10 seconds after each other exit.
 - **Configuration errors**: The service checks `config.json` before the first login. If it cannot patrol with the values, it logs the cause and waits 300 seconds before it exits. If all cameras are off and `rediscovery_interval_seconds` is `0`, the service stays idle until the next restart
 - **Camera disconnect handling**: Treats disconnected cameras as "active" (fail-safe hold)
-- **Process isolation**: Each camera has its own cookie jar and auth token (no shared state)
+- **Process isolation**: Each camera process has its own cookie jar and auth headers. The processes share only the login limit
 
 #### Power-outage field report
 

@@ -102,6 +102,8 @@ camera, and a missing, `null` or `true` value patrols it.
 
 `auth_backoff.bats` checks the login delay, its reset, its use across command substitutions, the retained session after a failed login, and the login count in one hour of an activity hold.
 
+`login_limit.bats` checks the login limit that all processes share: the 60-second window, failed requests, the race for the last slot with the real `flock`, and the fallback with one warning. `session_copy.bats` checks the session copy of a camera process, its faults, and six renewals at the same time. `login_limit_helper.bash` supplies a virtual clock and a ledger in the temp directory of each test. `supervisor.bats` counts the login requests of a start with five cameras.
+
 `capped_hold.bats` checks the next slot after a capped hold without dynamic auto-tracking. `tracking_retry.bats` checks the time between auto-tracking enable attempts.
 
 `preset_refresh.bats` checks the times of the preset reads, a moved preset, and a failed read that must not remove the old positions.
