@@ -70,10 +70,10 @@ count_lines() {
   [[ "$output" == *'__free logins=2'* ]]
 }
 
-@test "ledger times after a clock step back do not block a login" {
-  run limit_clock_back_probe
+@test "ledger times later than the uptime do not block a login" {
+  run limit_old_boot_probe
   [ "$status" -eq 0 ]
-  [[ "$output" == *'__clock_back rc=0 wait=0 delay=0 logins=1 ledger=1000'* ]]
+  [[ "$output" == *'__old_boot rc=0 wait=0 delay=0 logins=1 ledger=1000'* ]]
 }
 
 @test "discover.sh tells the operator when the shared limit stops its login" {
@@ -89,4 +89,11 @@ count_lines() {
   [[ "$output" == *'__process4 rc=0 wait=0 delay=0 logins=4 ledger=1002 1002 1002 1002'* ]]
   [[ "$output" == *'__boundary rc=1 wait=1 delay=0 logins=4 '* ]]
   [[ "$output" == *'__free rc=0 wait=0 delay=0 logins=5 '* ]]
+}
+
+@test "a wall clock step back does not clear the shared limit" {
+  run limit_wall_step_probe
+  [ "$status" -eq 0 ]
+  [[ "$output" == *'__stepped rc=1 wait=1 delay=0 logins=4 ledger=500 500 500 500'* ]]
+  [[ "$output" == *'__free rc=0 wait=0 delay=0 logins=5 ledger=561'* ]]
 }

@@ -6,6 +6,7 @@ source "$BATS_TEST_DIRNAME/auth_backoff_helper.bash"
 # Arguments: virtual time, then the login times in the shared ledger.
 limit_prepare() {
   BACKOFF_NOW_FILE="$BATS_TEST_TMPDIR/backoff-now"
+  export UPTIME_FILE=$BACKOFF_NOW_FILE
   backoff_time "$1"
   shift
   mkdir -p "$LOGIN_LIMIT_DIR"
@@ -119,10 +120,10 @@ limit_reauth_probe() {
   builtin printf '__free logins=%s\n' "$(backoff_logins)"
 }
 
-limit_clock_back_probe() {
+limit_old_boot_probe() {
   limit_prepare 1000 5000 5001 5002 5003
   api_init || return
-  limit_login clock_back
+  limit_login old_boot
 }
 
 # Six processes have the same session age, so their hourly renewals start together.
@@ -197,11 +198,47 @@ limit_bad_copy_probe() {
 
 limit_discover_probe() {
   local now
-  now=$(command date +%s)
+  read -r now _ < /proc/uptime
+  now=${now%.*}
   mkdir -p "$LOGIN_LIMIT_DIR"
   builtin printf '%s\n' "$now" "$now" "$now" "$now" > "$LOGIN_LIMIT_DIR/logins"
   "$AUTH_REAL_JQ" -n '{nvr_address:"https://example.invalid",username:"u",password:"p"}' > "$CONFIG_FILE"
   CONFIG_FILE="$CONFIG_FILE" bash "$BATS_TEST_DIRNAME/../discover.sh"
+}
+
+# The setup of the first login takes 2 seconds, so its request leaves at 1002.
+limit_send_time_probe() {
+  local process
+  limit_prepare 1000
+  # shellcheck disable=SC2329 # _api_login calls this stub.
+  jq() {
+    if [[ "$1" == -nc && ! -e "$BATS_TEST_TMPDIR/slow" ]]; then
+      : > "$BATS_TEST_TMPDIR/slow"
+      backoff_time 1002
+    fi
+    command jq "$@"
+  }
+  for process in 1 2 3 4; do ( api_init || exit; limit_login "process$process" ); done
+  api_init || return
+  backoff_time 1062
+  limit_login boundary
+  backoff_time 1063
+  limit_login free
+}
+
+# The wall clock steps back 4000 seconds. The uptime does not.
+limit_wall_step_probe() {
+  local process
+  limit_prepare 5000
+  UPTIME_FILE="$BATS_TEST_TMPDIR/uptime"
+  builtin printf '500.42 900.10\n' > "$UPTIME_FILE"
+  for process in 1 2 3 4; do ( api_init || exit; limit_login "process$process" ); done
+  api_init || return
+  backoff_time 1000
+  builtin printf '560.99 990.10\n' > "$UPTIME_FILE"
+  limit_login stepped
+  builtin printf '561.00 990.20\n' > "$UPTIME_FILE"
+  limit_login free
 }
 
 # The only login of the main process runs in a command substitution.
@@ -225,24 +262,4 @@ limit_subshell_session_probe() {
     backoff_time 4600
     api_ensure_auth )
   builtin printf '__due logins=%s\n' "$(backoff_logins)"
-}
-
-# The setup of the first login takes 2 seconds, so its request leaves at 1002.
-limit_send_time_probe() {
-  local process
-  limit_prepare 1000
-  # shellcheck disable=SC2329 # _api_login calls this stub.
-  jq() {
-    if [[ "$1" == -nc && ! -e "$BATS_TEST_TMPDIR/slow" ]]; then
-      : > "$BATS_TEST_TMPDIR/slow"
-      backoff_time 1002
-    fi
-    command jq "$@"
-  }
-  for process in 1 2 3 4; do ( api_init || exit; limit_login "process$process" ); done
-  api_init || return
-  backoff_time 1062
-  limit_login boundary
-  backoff_time 1063
-  limit_login free
 }

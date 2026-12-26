@@ -44,6 +44,8 @@ backoff_report() {
 backoff_prepare() {
   BACKOFF_NOW_FILE="$BATS_TEST_TMPDIR/backoff-now"
   backoff_time 1000
+  # The shared login limit uses the uptime, which must follow the virtual clock.
+  export UPTIME_FILE=$BACKOFF_NOW_FILE
   auth_init || return
   api_auth || return
 }

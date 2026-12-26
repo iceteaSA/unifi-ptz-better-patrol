@@ -6,6 +6,7 @@
 SCRIPT_DIR="${SCRIPT_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
 CONFIG_FILE="${CONFIG_FILE:-$SCRIPT_DIR/config.json}"
 LOGIN_LIMIT_DIR="${LOGIN_LIMIT_DIR:-/run/ptz-patrol}"
+UPTIME_FILE="${UPTIME_FILE:-/proc/uptime}"
 
 # --- Private globals (per-process after fork) ---
 _COOKIE_TEMP=""
@@ -242,17 +243,21 @@ _api_login_slot() {
   return "$rc"
 }
 
-# The caller holds the lock. The ledger has one line for each request: its time.
+# The caller holds the lock. The ledger has one line for each request: the uptime
+# in seconds. A step of the wall clock does not change the uptime, and a boot
+# clears /run.
 _api_login_ledger() {
   local ledger="$LOGIN_LIMIT_DIR/logins" now time
   local -a times=() used=()
   if [[ -e "$ledger" ]]; then
     { mapfile -t times < "$ledger"; } 2>/dev/null || return 2
   fi
-  printf -v now '%(%s)T' -1
+  { read -r now _ < "$UPTIME_FILE"; } 2>/dev/null || return 2
+  now=${now%%.*}
+  [[ "$now" =~ ^(0|[1-9][0-9]{0,11})$ ]] || return 2
   for time in "${times[@]}"; do
-    [[ "$time" =~ ^[1-9][0-9]{0,11}$ ]] || continue
-    # A time in the future means that the clock stepped back.
+    [[ "$time" =~ ^(0|[1-9][0-9]{0,11})$ ]] || continue
+    # A time later than the uptime is from a different boot.
     if (( time <= now && now - time <= LOGIN_LIMIT_SECONDS )); then used+=("$time"); fi
   done
   if (( ${#used[@]} >= LOGIN_LIMIT )); then
