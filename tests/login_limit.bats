@@ -82,3 +82,11 @@ count_lines() {
   [[ "$output" == *'The shared login limit has no free slot — run this command again in '* ]]
   [ ! -e "$AUTH_AUDIT_DIR/logins" ]
 }
+
+@test "a slot counts from the time of the request, not from the start of its setup" {
+  run limit_send_time_probe
+  [ "$status" -eq 0 ]
+  [[ "$output" == *'__process4 rc=0 wait=0 delay=0 logins=4 ledger=1002 1002 1002 1002'* ]]
+  [[ "$output" == *'__boundary rc=1 wait=1 delay=0 logins=4 '* ]]
+  [[ "$output" == *'__free rc=0 wait=0 delay=0 logins=5 '* ]]
+}

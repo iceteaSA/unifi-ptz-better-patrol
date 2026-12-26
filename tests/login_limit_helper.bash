@@ -226,3 +226,23 @@ limit_subshell_session_probe() {
     api_ensure_auth )
   builtin printf '__due logins=%s\n' "$(backoff_logins)"
 }
+
+# The setup of the first login takes 2 seconds, so its request leaves at 1002.
+limit_send_time_probe() {
+  local process
+  limit_prepare 1000
+  # shellcheck disable=SC2329 # _api_login calls this stub.
+  jq() {
+    if [[ "$1" == -nc && ! -e "$BATS_TEST_TMPDIR/slow" ]]; then
+      : > "$BATS_TEST_TMPDIR/slow"
+      backoff_time 1002
+    fi
+    command jq "$@"
+  }
+  for process in 1 2 3 4; do ( api_init || exit; limit_login "process$process" ); done
+  api_init || return
+  backoff_time 1062
+  limit_login boundary
+  backoff_time 1063
+  limit_login free
+}

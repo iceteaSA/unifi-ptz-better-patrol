@@ -273,7 +273,7 @@ api_auth() {
     log "api" "debug" "Login delayed after a failure — next attempt in ${_AUTH_WAIT}s"
     return 1
   fi
-  local now slot=0 old_delay=$_AUTH_DELAY old_next=$_AUTH_NEXT
+  local now rc=0 old_delay=$_AUTH_DELAY old_next=$_AUTH_NEXT
   local delay=$(( _AUTH_DELAY > 0 ? _AUTH_DELAY * 2 : 10 ))
   (( delay <= 300 )) || delay=300
   printf -v now '%(%s)T' -1
@@ -284,21 +284,15 @@ api_auth() {
     log "api" "debug" "Login not sent — cannot store the login delay"
     return 1
   fi
-  # Take the slot last, so that a login that is not sent does not use one.
-  _api_login_slot || slot=$?
-  if (( slot == 1 )); then
+  _api_login || rc=$?
+  if (( rc == 2 )); then
     # No login failed, so the delay after a failure must not grow.
     _AUTH_DELAY=$old_delay; _AUTH_NEXT=$old_next; _AUTH_WAIT=$_LOGIN_SLOT_WAIT
     _api_auth_store_state || true
     log "api" "debug" "Login delayed by the shared limit ($LOGIN_LIMIT in ${LOGIN_LIMIT_SECONDS}s) — next free slot in ${_LOGIN_SLOT_WAIT}s"
     return 1
   fi
-  # A command substitution cannot keep the flag, so it does not write the warning.
-  if (( slot != 0 && _LOGIN_LIMIT_WARNED == 0 )) && [[ "$BASHPID" == "$_API_OWNER_PID" ]]; then
-    _LOGIN_LIMIT_WARNED=1
-    log "api" "warn" "Cannot use the shared login limit in $LOGIN_LIMIT_DIR — only the login delay of each process applies" >&2
-  fi
-  if ! _api_login; then
+  if (( rc != 0 )); then
     _LAST_AUTH=0
     printf -v now '%(%s)T' -1
     _AUTH_NEXT=$(( now + delay ))
@@ -325,13 +319,23 @@ _api_jar_has_cookie() {
 }
 
 # Write the new session to separate files. Protect can still accept the old
-# session, so a failed login must not remove it.
+# session, so a failed login must not remove it. Returns 2 without a request if
+# the shared limit has no free slot.
 _api_login() {
-  local response payload curl_rc=0 token csrf_token
+  local response payload curl_rc=0 token csrf_token slot=0
   ( umask 077; : > "$_COOKIE_TEMP.new" && : > "$_AUTH_HEADERS_TEMP.new" ) || return 1
   : > "$_HEADERS_TEMP"
   payload=$(jq -nc --rawfile u <(printf '%s' "$_USERNAME") --rawfile p <(printf '%s' "$_PASSWORD") \
     '{username:$u, password:$p, rememberMe:true, token:""}') || return 1
+  # The setup can take seconds, so take the slot immediately before the request.
+  # Its time in the ledger is then the time of the request.
+  _api_login_slot || slot=$?
+  (( slot != 1 )) || return 2
+  # A command substitution cannot keep the flag, so it does not write the warning.
+  if (( slot != 0 && _LOGIN_LIMIT_WARNED == 0 )) && [[ "$BASHPID" == "$_API_OWNER_PID" ]]; then
+    _LOGIN_LIMIT_WARNED=1
+    log "api" "warn" "Cannot use the shared login limit in $LOGIN_LIMIT_DIR — only the login delay of each process applies" >&2
+  fi
   # curl can replace the cookie file, so the umask also applies to curl.
   response=$(umask 077; curl -q -k --connect-timeout 3 --max-time 10 -D "$_HEADERS_TEMP" -c "$_COOKIE_TEMP.new" -s -X POST \
     -H "Content-Type: application/json" \
