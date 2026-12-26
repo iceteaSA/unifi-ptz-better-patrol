@@ -141,6 +141,10 @@ load supervisor_helper
   run supervisor_probe '{"rediscovery_interval_seconds":"600","reauth_seconds":3600.0,"camera_overrides":{"cam1":{},"cam2":null}}' SUP_STOP_ON='main-sleep 600'
   [ "$status" -eq 0 ]
   assert_contains "$output" 'patrol launched'
+  # A negative interval also turns re-discovery off.
+  run supervisor_probe '{"rediscovery_interval_seconds":-1}' SUP_STOP_ON='main-sleep' SUP_CHILD_DIES=1
+  assert_contains "$output" 'patrol launched'
+  assert_not_contains "$output" 'Invalid defaults'
 }
 
 @test "disabled cameras without re-discovery keep the service idle after one login" {

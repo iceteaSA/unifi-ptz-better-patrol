@@ -109,11 +109,10 @@ if [[ "$auto_discover" != "true" ]]; then
   exit_slowly "auto_discover is disabled, enable it in config.json to use patrol"
 fi
 config_valid=$(cfg '
-  def seconds: tostring | test("^[0-9]+$");
   (.defaults | type == "object")
   and ((.camera_overrides // {}) | type == "object" and all(.[]; . == null or . == false or type == "object"))
-  and ((.reauth_seconds // 3600) | seconds)
-  and ((.rediscovery_interval_seconds // 600) | seconds)
+  and ((.reauth_seconds // 3600) | tostring | test("^[0-9]+$"))
+  and ((.rediscovery_interval_seconds // 600) | tostring | test("^-?[0-9]+$"))
 ') || config_valid=false
 if [[ "$config_valid" != "true" ]]; then
   exit_slowly "Invalid defaults, camera_overrides, reauth_seconds, or rediscovery_interval_seconds in config.json"
