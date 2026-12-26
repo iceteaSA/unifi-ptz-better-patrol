@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.10.0](https://github.com/iceteaSA/unifi-ptz-better-patrol/compare/v1.9.4...v1.10.0) (2026-12-26)
+
+
+### Features
+
+* keep patrol running unattended and record each camera's last move ([#50](https://github.com/iceteaSA/unifi-ptz-better-patrol/issues/50)) ([a16343f](https://github.com/iceteaSA/unifi-ptz-better-patrol/commit/a16343f9936a801faa16bc6882c43f70333ebec3))
+
 ## [1.9.4](https://github.com/iceteaSA/unifi-ptz-better-patrol/compare/v1.9.3...v1.9.4) (2026-12-05)
 
 
