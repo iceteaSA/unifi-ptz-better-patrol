@@ -44,7 +44,10 @@ api_get_preset_positions() {
     printf '[%s{"slot":4,"pan":%s,"tilt":10000,"zoom":97},{"slot":2,"pan":17000,"tilt":10000,"zoom":97}]' "${REFRESH_SLOT0#omit}" "$REFRESH_PAN"
     return
   fi
-  printf '[{"slot":0,"pan":7000,"tilt":10000,"zoom":97},{"slot":4,"pan":%s,"tilt":10000,"zoom":97},{"slot":2,"pan":17000,"tilt":10000,"zoom":97}]' "$REFRESH_PAN"
+  # The text of an equal reply can differ from the cached text.
+  local space=""
+  (( ${#lines[@]} == 1 )) || space=" "
+  printf '[%s{"slot":0,"pan":7000,"tilt":10000,"zoom":97},{"slot":4,"pan":%s,"tilt":10000,"zoom":97},{"slot":2,"pan":17000,"tilt":10000,"zoom":97}]' "$space" "$REFRESH_PAN"
 }
 
 REFRESH_AT_SLOT=0
