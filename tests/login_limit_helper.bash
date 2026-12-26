@@ -315,3 +315,86 @@ limit_failed_write_probe() {
   ( api_init || exit; limit_login fifth )
   builtin printf '__files=%s|\n' "$(cd "$LOGIN_LIMIT_DIR" && builtin printf '%s ' .[!.]* *)"
 }
+
+# Wait for a file, but not longer than 10 seconds.
+limit_wait_for() {
+  local try
+  for (( try = 0; try < 500; try++ )); do
+    [[ ! -e "$1" ]] || return 0
+    command sleep 0.02
+  done
+  builtin printf '__timeout %s\n' "$1" >&2
+  return 1
+}
+
+# The fifth login, at the two times next to the end of the window.
+limit_edges() {
+  api_init || return
+  backoff_time "$1"
+  limit_login refused
+  backoff_time "$(( $1 + 1 ))"
+  limit_login free
+}
+
+# Four processes reserve at 1000, and their requests all return at 1003.
+limit_two_wave_probe() {
+  local process
+  limit_prepare 1000
+  # shellcheck disable=SC2329 # _api_login calls this stub.
+  curl() {
+    command curl "$@"
+    : > "$BATS_TEST_TMPDIR/sent-$process"
+    limit_wait_for "$BATS_TEST_TMPDIR/return"
+  }
+  for process in 1 2 3 4; do ( api_init || exit; limit_login "process$process" ) & done
+  for process in 1 2 3 4; do limit_wait_for "$BATS_TEST_TMPDIR/sent-$process"; done
+  builtin printf '__in_flight ledger=%s\n' "$(limit_ledger)"
+  backoff_time 1003
+  : > "$BATS_TEST_TMPDIR/return"
+  wait
+  unset -f curl
+  builtin printf '__returned ledger=%s\n' "$(limit_ledger)"
+  limit_edges 1063
+}
+
+# The requests return at 1003, but no process can write that to the ledger.
+limit_not_finished_probe() {
+  local process
+  limit_prepare 1000
+  # shellcheck disable=SC2329 # _api_login calls these stubs.
+  curl() { command curl "$@"; backoff_time 1003; : > "$BATS_TEST_TMPDIR/returned"; }
+  # shellcheck disable=SC2329
+  mv() {
+    [[ "$*" != *"$LOGIN_LIMIT_DIR/"* || ! -e "$BATS_TEST_TMPDIR/returned" ]] || return 1
+    command mv "$@"
+  }
+  for process in 1 2 3 4; do
+    rm -f "$BATS_TEST_TMPDIR/returned"
+    backoff_time 1000
+    ( api_init || exit; limit_login "process$process" )
+  done
+  unset -f curl mv
+  limit_edges 1070
+}
+
+# Each process stops while its request runs.
+limit_stopped_probe() {
+  local process
+  limit_prepare 1000
+  # A stopped process cannot remove its temp files. Keep them in the test directory.
+  # shellcheck disable=SC2329 # api_init calls this stub.
+  mktemp() { command mktemp "$BATS_TEST_TMPDIR/${1##*/}"; }
+  # shellcheck disable=SC2329 # _api_login calls this stub.
+  curl() { command curl "$@"; kill -KILL "$_API_OWNER_PID"; }
+  for process in 1 2 3 4; do ( api_init || exit; limit_login "process$process" ) || true; done
+  unset -f curl
+  limit_edges 1070
+}
+
+limit_failed_setup_probe() {
+  limit_prepare 1000
+  api_init || return
+  # shellcheck disable=SC2329 # _api_login calls this stub.
+  jq() { return 5; }
+  limit_login setup
+}

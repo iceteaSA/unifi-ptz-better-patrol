@@ -122,3 +122,35 @@ count_lines() {
     [[ "$output" == *'__files=.[!.]* login.lock logins |'* ]]
   done
 }
+
+@test "four requests that return at 1003 block a fifth login until 1064" {
+  run limit_two_wave_probe
+  [ "$status" -eq 0 ]
+  [[ "$output" != *'__timeout'* && "$output" != *'Cannot use the shared login limit'* ]]
+  [[ "$output" =~ '__in_flight ledger=pending 1000 '[0-9]+' pending 1000 '[0-9]+' pending 1000 '[0-9]+' pending 1000 '[0-9]+$'\n' ]]
+  [[ "$output" == *'__returned ledger=1003 1003 1003 1003'$'\n'* ]]
+  [[ "$output" == *'__refused rc=1 wait=1 delay=0 logins=4 '* ]]
+  [[ "$output" == *'__free rc=0 wait=0 delay=0 logins=5 ledger=1064'* ]]
+}
+
+@test "a reservation that cannot be finished blocks until 1071" {
+  run limit_not_finished_probe
+  [ "$status" -eq 0 ]
+  [[ "$output" == *'__process4 rc=0 '* ]]
+  [[ "$output" == *'__refused rc=1 wait=1 delay=0 logins=4 '* ]]
+  [[ "$output" == *'__free rc=0 wait=0 delay=0 logins=5 ledger=1071'* ]]
+}
+
+@test "the reservation of a stopped process ends at 1071" {
+  run limit_stopped_probe
+  [ "$status" -eq 0 ]
+  [[ "$output" != *'__process'* ]]
+  [[ "$output" == *'__refused rc=1 wait=1 delay=0 logins=4 '* ]]
+  [[ "$output" == *'__free rc=0 wait=0 delay=0 logins=5 ledger=1071'* ]]
+}
+
+@test "a login that stops in its setup uses no slot" {
+  run limit_failed_setup_probe
+  [ "$status" -eq 0 ]
+  [[ "$output" == *'__setup rc=1 wait=0 delay=10 logins=0 ledger='$'\n'* || "$output" == *'__setup rc=1 wait=0 delay=10 logins=0 ledger=' ]]
+}

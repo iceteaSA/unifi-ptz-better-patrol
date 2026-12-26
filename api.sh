@@ -25,6 +25,7 @@ _AUTH_LOG_AT=0
 _AUTH_DENIED=""
 _AUTH_UNSAVED=0
 _LOGIN_SLOT_WAIT=0
+_LOGIN_PENDING=""
 _LOGIN_LIMIT_WARNED=0
 _SESSION_COOKIE=""
 _SESSION_HEADERS=""
@@ -229,45 +230,68 @@ _api_auth_store_state() {
 # 4 seconds. This limit is lower, so that other clients of the user can log in.
 LOGIN_LIMIT=4
 LOGIN_LIMIT_SECONDS=60
+# curl stops a login request after this time.
+LOGIN_MAX_SECONDS=10
 
 # Take a slot for one login request from the limit that all processes on this
 # host share. Returns 1 if no slot is free, with the seconds to the next one in
 # _LOGIN_SLOT_WAIT. Returns 2 if the lock or the ledger is not usable.
-_api_login_slot() {
+_api_login_slot() { _api_login_lock reserve; }
+
+# Write the time at which the request returned. If this fails, the reservation
+# stays and blocks its slot for longer.
+_api_login_finish() { _api_login_lock finish; }
+
+_api_login_lock() {
   local lock_fd rc=0
   [[ -d "$LOGIN_LIMIT_DIR" ]] || ( umask 022; mkdir -p "$LOGIN_LIMIT_DIR" ) 2>/dev/null || return 2
   { exec {lock_fd}>>"$LOGIN_LIMIT_DIR/login.lock"; } 2>/dev/null || return 2
   # A holder needs only milliseconds. The timeout is for a holder that stopped.
-  if flock -w 2 "$lock_fd" 2>/dev/null; then _api_login_ledger || rc=$?; else rc=2; fi
+  if flock -w 2 "$lock_fd" 2>/dev/null; then _api_login_ledger "$1" || rc=$?; else rc=2; fi
   exec {lock_fd}>&-
   return "$rc"
 }
 
-# The caller holds the lock. The ledger has one line for each request: the uptime
-# in seconds. A step of the wall clock does not change the uptime, and a boot
-# clears /run.
+# The caller holds the lock. Argument: reserve or finish.
+# The ledger has one line for each request, with the uptime in seconds. A step of
+# the wall clock does not change the uptime, and a boot clears /run.
+#   pending TIME PID  a reservation. Protect can get the request until curl stops
+#                     it, so the line also counts for LOGIN_MAX_SECONDS.
+#   TIME              the return of a request, which is not before Protect got it.
 _api_login_ledger() {
-  local ledger="$LOGIN_LIMIT_DIR/logins" now time
-  local -a times=() used=()
+  local ledger="$LOGIN_LIMIT_DIR/logins" now line time keep free=0
+  local row='^(pending )?(0|[1-9][0-9]{0,11})( [0-9]+)?$'
+  local -a lines=() used=()
   if [[ -e "$ledger" ]]; then
     [[ -f "$ledger" ]] || return 2
-    { mapfile -t times < "$ledger"; } 2>/dev/null || return 2
+    { mapfile -t lines < "$ledger"; } 2>/dev/null || return 2
   fi
   { read -r now _ < "$UPTIME_FILE"; } 2>/dev/null || return 2
   now=${now%%.*}
   [[ "$now" =~ ^(0|[1-9][0-9]{0,11})$ ]] || return 2
-  for time in "${times[@]}"; do
-    [[ "$time" =~ ^(0|[1-9][0-9]{0,11})$ ]] || continue
+  for line in "${lines[@]}"; do
+    [[ "$line" =~ $row ]] || continue
+    if [[ "$1" == finish && "$line" == "$_LOGIN_PENDING" ]]; then _LOGIN_PENDING=""; continue; fi
+    time=${BASH_REMATCH[2]} keep=$LOGIN_LIMIT_SECONDS
+    [[ "$line" != pending* ]] || keep=$(( LOGIN_LIMIT_SECONDS + LOGIN_MAX_SECONDS ))
     # A time later than the uptime is from a different boot.
-    if (( time <= now && now - time <= LOGIN_LIMIT_SECONDS )); then used+=("$time"); fi
-  done
-  if (( ${#used[@]} >= LOGIN_LIMIT )); then
+    (( time <= now && now - time <= keep )) || continue
+    used+=("$line")
     # Times are in whole seconds, so a slot is free only after the full window.
-    _LOGIN_SLOT_WAIT=$(( ${used[-LOGIN_LIMIT]} + LOGIN_LIMIT_SECONDS + 1 - now ))
+    time=$(( time + keep + 1 ))
+    if (( free == 0 || time < free )); then free=$time; fi
+  done
+  if [[ "$1" == finish ]]; then
+    used+=("$now")
+  elif (( ${#used[@]} >= LOGIN_LIMIT )); then
+    _LOGIN_SLOT_WAIT=$(( free - now ))
     return 1
+  else
+    _LOGIN_PENDING="pending $now $BASHPID"
+    used+=("$_LOGIN_PENDING")
   fi
   # The rename keeps the old requests if the write fails, for example on a full disk.
-  if ! { printf '%s\n' "${used[@]}" "$now" > "$ledger.tmp" && mv -f "$ledger.tmp" "$ledger"; } 2>/dev/null; then
+  if ! { printf '%s\n' "${used[@]}" > "$ledger.tmp" && mv -f "$ledger.tmp" "$ledger"; } 2>/dev/null; then
     rm -f "$ledger.tmp" 2>/dev/null
     return 2
   fi
@@ -346,8 +370,7 @@ _api_login() {
   : > "$_HEADERS_TEMP"
   payload=$(jq -nc --rawfile u <(printf '%s' "$_USERNAME") --rawfile p <(printf '%s' "$_PASSWORD") \
     '{username:$u, password:$p, rememberMe:true, token:""}') || return 1
-  # The setup can take seconds, so take the slot immediately before the request.
-  # Its time in the ledger is then the time of the request.
+  # Take the slot after the setup, so that a login that is not sent does not use one.
   _api_login_slot || slot=$?
   (( slot != 1 )) || return 2
   if (( slot != 0 )); then
@@ -355,10 +378,12 @@ _api_login() {
     _api_login_limit_warn
   fi
   # curl can replace the cookie file, so the umask also applies to curl.
-  response=$(umask 077; curl -q -k --connect-timeout 3 --max-time 10 -D "$_HEADERS_TEMP" -c "$_COOKIE_TEMP.new" -s -X POST \
+  response=$(umask 077; curl -q -k --connect-timeout 3 --max-time "$LOGIN_MAX_SECONDS" -D "$_HEADERS_TEMP" -c "$_COOKIE_TEMP.new" -s -X POST \
     -H "Content-Type: application/json" \
     --data-binary @- \
     "$_NVR_ADDRESS/api/auth/login" <<< "$payload") || curl_rc=$?
+  # The lock is not held during the request, so other processes do not wait for it.
+  (( slot != 0 )) || _api_login_finish || true
   if (( curl_rc != 0 )); then
     log "api" "error" "Auth failed — login request error (curl rc $curl_rc)"
     return 1
