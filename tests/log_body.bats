@@ -2,6 +2,9 @@
 
 load log_body_helper
 
+# body_prepare keeps the EXIT trap of api_init away from Bats.
+teardown() { api_cleanup; }
+
 CAMERAS='[{"id":"cam1","name":"Yard","type":"UVC G6 PTZ","state":"CONNECTED"}]'
 
 @test "a GET that logs in again after a 401 captures only the JSON body" {
