@@ -71,7 +71,7 @@ api_init() {
 api_cleanup() {
   rm -f "$_COOKIE_TEMP" "$_HEADERS_TEMP" "$_AUTH_HEADERS_TEMP" "$_BODY_TEMP"
   # An empty base path means that api_init did not make these files.
-  [[ -z "$_COOKIE_TEMP" ]] || rm -f "$_COOKIE_TEMP.new" "$_COOKIE_TEMP.wait" "$_COOKIE_TEMP.nolimit"
+  [[ -z "$_COOKIE_TEMP" ]] || rm -f "$_COOKIE_TEMP.new" "$_COOKIE_TEMP.wait" "$_COOKIE_TEMP.nolimit" "$_COOKIE_TEMP.skipped"
   [[ -z "$_AUTH_HEADERS_TEMP" ]] || rm -f "$_AUTH_HEADERS_TEMP.new"
   local pids
   pids=$(jobs -p)
@@ -743,6 +743,32 @@ _LAST_SMART_INFERRED=0
 _LAST_ACTIVITY_KNOWN=0
 _LAST_CAM_NAME=""
 
+# The last state that Protect gave for the camera of this process, the time of
+# its last change, and the time of its last log line.
+_CAM_STATE=CONNECTED
+_CAM_STATE_SINCE=0
+_CAM_STATE_LOG_AT=0
+
+# An offline camera gets a poll each few seconds, possibly for days. Log each
+# change of state, and then one line each 300 seconds.
+_api_log_camera_state() {
+  local tag=$1 state=$2 now
+  [[ "$state" != CONNECTED || "$_CAM_STATE" != CONNECTED ]] || return 0
+  printf -v now '%(%s)T' -1
+  if [[ "$state" == CONNECTED ]]; then
+    log "$tag" "info" "Camera state=CONNECTED again — was $_CAM_STATE for $(( now - _CAM_STATE_SINCE ))s"
+  elif [[ "$state" != "$_CAM_STATE" ]]; then
+    log "$tag" "warn" "Camera state=$state — treating as active"
+  elif (( now - _CAM_STATE_LOG_AT >= 300 )); then
+    log "$tag" "warn" "Camera state=$state for $(( now - _CAM_STATE_SINCE ))s — treating as active"
+  else
+    return 0
+  fi
+  [[ "$state" == "$_CAM_STATE" ]] || _CAM_STATE_SINCE=$now
+  _CAM_STATE=$state
+  _CAM_STATE_LOG_AT=$now
+}
+
 is_tracking() {
   local cam_id=$1 motion_hold=$2
   local last_goto_ts=${3:-0}
@@ -790,8 +816,8 @@ is_tracking() {
   _LAST_CAM_NAME=$camera_name
 
   # Check camera is still connected
+  _api_log_camera_state "$cam_id" "$cam_state"
   if [[ "$cam_state" != "CONNECTED" ]]; then
-    log "$cam_id" "warn" "Camera state=$cam_state — treating as active"
     return 0
   fi
   _LAST_ACTIVITY_KNOWN=1
