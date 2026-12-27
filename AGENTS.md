@@ -76,9 +76,9 @@ discover.sh   -> api.sh
   small `jq`/`date` invocations.
 - `date -d "yesterday" || date -v-1d` (GNU/BSD fallback) and `LC_ALL=C date +%a` (locale-proof
   day names) exist on purpose in the schedule code.
-- The systemd unit stayed installed in the firmware update that we measured. `install.sh` also
+- The systemd unit stayed installed in a measured firmware update. `install.sh` also
   writes `/data/on_boot.d/10-ptz-patrol.sh`, which runs `install.sh --bootstrap`. This hook is
-  only for systems that run `/data/on_boot.d`. The recorders that we measured do not use it.
+  only for systems that run `/data/on_boot.d`. The measured recorders do not use it.
 - `ptz-patrol.service` unsets proxy environment settings to prevent proxy exposure of
   webhook and NVR traffic.
 
@@ -90,8 +90,10 @@ discover.sh   -> api.sh
 - Every request needs **all three** of: `TOKEN:` header (`.deviceToken` from the login body),
   `X-CSRF-Token:` header (from the login *response header*), and the cookie jar. `curl -k`
   everywhere — the NVR cert is self-signed; do not "fix" this.
-- Re-auth is time-based (`reauth_seconds`, default 3600) via `api_ensure_auth`; 401/403 also
-  triggers an immediate re-auth inside the retry wrappers.
+- Re-auth is time-based: `api_ensure_auth` logs in again after `reauth_seconds` (default 3600).
+  After a 401 or 403, the retry wrappers also try to log in again. `_api_reauth` sends no login
+  if the last good login was less than 60 seconds ago. For an endpoint that a login did not
+  correct, this time is 600 seconds. The login delay and the shared limit can also prevent it.
 - **`ptzPresetPositions` on the camera object is empty on many firmware versions.** Presets
   must come from `GET /cameras/{id}/ptz/preset`.
 - `POST /cameras/{id}/ptz/goto/{slot}` returns **200 *or* 204** — treat both as success; 404
@@ -218,6 +220,9 @@ logs. `config.json.example` is the schema and gets copied to `config.json` on in
   `api_get`/`api_post`/`api_patch` set the `_LAST_HTTP_CODE` / `_LAST_BODY` globals.
   `api_post_status` starts a background request and sets `_LAST_STATUS_PID`, without
   waiting for the request.
+- In `api_get_with_retry` and `api_post_with_retry`, stdout has only the result, because
+  callers capture it. Send their log lines to stderr (`>&2`). Do the same for the functions
+  that they call and that can log.
 
 ## Contribution workflow
 

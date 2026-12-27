@@ -31,7 +31,7 @@ Tested with: **G5 PTZ**, **G6 PTZ**, and **AI PTZ Industrial** cameras only. Oth
 - **Resilient Operation**: Automatic retry with exponential backoff, per-camera restart on errors
 - **Graceful Shutdown**: Clean SIGTERM handling with optional "go home" on service stop
 - **Re-Auth Handling**: Transparent token refresh keeps long-running patrols alive
-- **Firmware Update Survival**: The systemd unit stayed installed in the UniFi OS update that we measured. A unit from 2026-11-19 was there after UNVR firmware 6.1.7 of 2026-11-25. The installer also writes a hook in `/data/on_boot.d`, but the recorders that we measured do not use that directory
+- **Firmware Update Survival**: The systemd unit stayed installed in a measured UniFi OS update
 - **Lightweight**: ~11 MB RSS total, ~8% of one CPU core for 3 cameras
 
 > This project is built and maintained independently in spare time. If it saves you from wiring up Home Assistant automations or dealing with the terrible default patrol mode, [consider supporting it](https://ko-fi.com/H2H719VB0U).
@@ -623,20 +623,24 @@ The patrol hold checks these signals in priority order:
 - **Per-camera restart**: If a patrol loop crashes, it restarts after 10 seconds
 - **No-preset backoff**: Cameras with fewer than 2 presets re-check every 5 minutes instead of spamming retries
 - **Login delay**: After a failed login, patrol sends no login request for 10 seconds. The delay doubles after each failure to a maximum of 300 seconds. A good login resets it. Each camera process has its own delay
-- **Start login and shared limit**: At a start, only the main process logs in. Each camera process starts with a private copy of that session. If the copy is not usable, the camera process logs in. All patrol processes on the recorder together send a maximum of 4 login requests in 60 seconds. If no login slot is free, a process keeps its session and tries again. Other clients of the same Protect user can then also log in. In version 1.10.0, each process logged in at the start. On a recorder with five cameras (Protect 7.4), Protect accepted five logins in 2.8 seconds and rejected the sixth (HTTP 429). Patrol of that camera started 71 seconds late. If patrol cannot use the files of the limit in `/run/ptz-patrol/`, it logs a warning. Then only the login delay of each process applies
+- **Start login and shared limit**: At a start, only the main process logs in. Each camera process starts with a private copy of that session. If the copy is not usable, the camera process logs in. All patrol processes on the recorder together send a maximum of 4 login requests in 60 seconds. If no slot is free, a process keeps its session and tries again. If patrol cannot use the files of the limit in `/run/ptz-patrol/`, it logs a warning. Then only the login delay of each process applies
 - **Session renewal**: If a login fails, patrol continues to use the old session until a new login works
 - **Preset list**: Patrol reads the positions again each hour, and each minute while it has none. If a goto does not reach its target, patrol also reads them one time in an hour. If a reply has no usable position for a preset, patrol keeps the old position. A preset that you save at a new view then needs no restart. A new preset needs a restart
 - **Startup retry**: The login and the camera discovery have no attempt limit. Each delay starts at 10 seconds and doubles to a maximum of 300 seconds. After a power cut, patrol waits until Protect and the cameras are ready.
 - **Service restart**: The service exits with status 0 only for a requested stop. systemd starts it again 10 seconds after each other exit.
 - **Configuration errors**: The service checks `config.json` before the first login. If it cannot patrol with the values, it logs the cause and waits 300 seconds before it exits. If all cameras are off and `rediscovery_interval_seconds` is `0`, the service stays idle until the next restart
 - **Camera disconnect handling**: Treats disconnected cameras as "active" (fail-safe hold)
-- **Process isolation**: Each camera process has its own cookie jar and auth headers. The processes share only the login limit
+- **Process isolation**: Each camera process has its own cookie jar and auth headers. The only item that they share is the shared limit of 4 login requests in 60 seconds
 
 #### Power-outage field report
 
 In a production four-camera UNVR deployment reported on 2026-08-09, a site-wide power outage left the NVR running on UPS while all four cameras were down for about 2.5 hours. Every patrol loop held position through the camera-disconnected fail-safe path. The surrounding journal contains zero `Patrol loop exited — restarting in 10s` entries across about 14 hours, all four camera subshells kept their original PIDs, and patrol resumed without operator action when camera power returned.
 
 The journal has a gap during the outage. The most likely cause is the log rate limit in versions before 1.6.1, described in Troubleshooting. This is a field report, not a lab result: the evidence for the outage window is the surviving process table and the surrounding hours of logs, not a continuous record.
+
+#### Login limit field report
+
+In version 1.10.0, each process logged in at the start. On a recorder with five cameras (Protect 7.4), Protect accepted five logins in 2.8 seconds and rejected the sixth (HTTP 429). Patrol of that camera started 71 seconds late. The shared limit is lower than this, so that other clients of the same Protect user can also log in.
 
 ## Resource Usage
 
@@ -773,7 +777,7 @@ journalctl -u systemd-journald | grep 'Suppressed .* ptz-patrol'
 
 With a 1-day window, journald reports the suppression only when the next window starts. Upgrade to version 1.6.1 or newer. The updated unit has a limit of 2000 lines in each 30-second window. This also limits a runaway loop. The installer replaces the unit and reloads systemd on upgrade.
 
-A firmware update did not remove the unit on the recorder that we measured. If the unit is missing, run `bash /data/ptz-patrol/install.sh --bootstrap`, then `systemctl start ptz-patrol`.
+In a measured firmware update, the unit stayed installed: a unit from 2026-11-19 was there after UNVR firmware 6.1.7 of 2026-11-25. The installer also writes a hook in `/data/on_boot.d`, but the measured recorders do not use that directory. If the unit is missing, run `bash /data/ptz-patrol/install.sh --bootstrap`, then `systemctl start ptz-patrol`.
 
 `systemctl restart systemd-journald` clears journald's rate-limit state inside the window, but upgrading is the fix.
 
