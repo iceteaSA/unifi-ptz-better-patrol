@@ -175,3 +175,14 @@ count_lines() {
   [[ "$output" == *'__umask=000 modes=755,755'* ]]
   [[ "$output" == *'__umask=077 modes=755,755'* ]]
 }
+
+@test "a camera process writes its own fallback warning after the main process" {
+  run limit_child_warning_probe
+  [ "$status" -eq 0 ]
+  count_lines 'Cannot use the shared login limit'
+  [ "$LINES_FOUND" -eq 2 ]
+  output=${output#*__camera}
+  count_lines 'Cannot use the shared login limit'
+  [ "$LINES_FOUND" -eq 1 ]
+  [[ "$output" == *'__second rc=0 wait=0 delay=0 logins=3 '* ]]
+}

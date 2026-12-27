@@ -59,6 +59,7 @@ api_init() {
   # A camera process must not use the login delay of the main process.
   _API_OWNER_PID=$BASHPID
   _AUTH_NEXT=0; _AUTH_DELAY=0; _AUTH_GOOD_AT=0; _AUTH_LOG_AT=0; _AUTH_DENIED=""; _AUTH_UNSAVED=0
+  _LOGIN_SLOT_WAIT=0; _LOGIN_PENDING=""; _LOGIN_LIMIT_WARNED=0
   trap 'api_cleanup' EXIT
   _COOKIE_TEMP=$(mktemp /tmp/ptz-patrol-cookie-XXXXXX) || return 1
   _HEADERS_TEMP=$(mktemp /tmp/ptz-patrol-headers-XXXXXX) || return 1

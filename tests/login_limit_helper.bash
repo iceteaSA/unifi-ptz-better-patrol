@@ -423,3 +423,17 @@ limit_directory_probe() {
       "$(stat -c %a "${LOGIN_LIMIT_DIR%/*}" "$LOGIN_LIMIT_DIR" | paste -sd,)"
   done
 }
+
+# The main process writes its warning before the camera process starts.
+limit_child_warning_probe() {
+  limit_prepare 1000
+  mkdir "$LOGIN_LIMIT_DIR/login.lock"
+  api_init || return
+  limit_login main
+  (
+    api_init || exit
+    builtin printf '__camera\n'
+    limit_login first
+    limit_login second
+  )
+}
