@@ -176,7 +176,7 @@ Break these and the camera ends up in a wrong state that nothing corrects.
   main session (`api_save_session`, `api_use_session`). It logs in at its start only if it
   cannot use the copy. Each process then logs in again for its own
   session, each hour by default (`reauth_seconds`).
-- All processes on the recorder share the login limit in `/run/ptz-patrol/`: a maximum of
+- All processes on the recorder use the shared limit in `/run/ptz-patrol/`: a maximum of
   4 login requests in 60 seconds. If the files of the limit are not usable, only the login
   delay of each process applies.
 - A restart loop runs `patrol_camera`. Exit 2 is permanent, for example fewer than 2 presets,
