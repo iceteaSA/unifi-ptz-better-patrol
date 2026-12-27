@@ -5,6 +5,8 @@
 # SUP_CAMERAS is the number of cameras. SUP_STOP_PATROLS stops the service when
 # that number of cameras patrol. SUP_SESSION_LOST=1 removes the main session
 # after the first camera list, so camera processes have no session to copy.
+# SUP_OFFLINE has "camera:request" pairs. The camera is DISCONNECTED in that
+# camera list request.
 # SUP_LIST_401 is the number of the camera list request that gets HTTP 401.
 
 printf() {
@@ -112,6 +114,13 @@ curl() {
       local number
       for (( number = 2; number <= ${SUP_CAMERAS:-1}; number++ )); do
         body="${body%]},{\"id\":\"cam$number\",\"name\":\"Cam$number\",\"state\":\"$state\",\"featureFlags\":{\"isPtz\":true}}]"
+      done
+      local pair part
+      for pair in ${SUP_OFFLINE:-}; do
+        [[ "${pair#*:}" == "$SUP_COUNT" ]] || continue
+        part=${pair%%:*}
+        part="\"name\":\"C${part:1}\",\"state\":"
+        body=${body/"$part\"CONNECTED\""/"$part\"DISCONNECTED\""}
       done
       if [[ "${SUP_SESSION_LOST:-0}" == 1 && "$SUP_COUNT" == 1 ]]; then rm -f "$(< "$SUP_DIR/main-cookie")"; fi
       ;;

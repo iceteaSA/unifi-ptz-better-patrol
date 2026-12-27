@@ -759,6 +759,10 @@ journalctl -u ptz-patrol.service -p warning                # Warnings and errors
 
 ## Troubleshooting
 
+### A camera does not patrol after it goes offline
+
+Look in the journal with `journalctl -u ptz-patrol.service`. Discovery writes `state DISCONNECTED — skipped by discovery` with the `main` tag for each PTZ camera that is not connected. A patrol that holds for an offline camera writes `Camera state=DISCONNECTED` with the camera id.
+
 ### Protect reports smart detection with no open smart event
 
 Protect can keep `isSmartDetected` on after a camera stops tracking. A restart of `unifi-protect` clears the flag in Protect. Patrol can resume without that restart. It ignores the stale flag until the flag clears or a new smart event starts.

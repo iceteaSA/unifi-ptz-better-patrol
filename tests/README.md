@@ -98,6 +98,8 @@ camera, and a missing, `null` or `true` value patrols it.
 
 `stale_smart.bats` uses `stale_smart_helper.bash` for virtual time and file-backed request counts. It checks the two-poll stale verdict, long holds, recent event ends, request errors, the latch request budget, latch recovery, motion fall-through, and hold heartbeats. The field timeline includes a disconnect and two new events.
 
+`offline_camera.bats` checks the log lines of a camera that is not `CONNECTED`, with the return code and globals of each poll. `offline_camera_helper.bash` supplies virtual time. `discover_offline.bats` checks the log lines for PTZ cameras that discovery skips.
+
 `supervisor.bats` runs the real `ptz-patrol.sh` with the stubs in `fixtures/supervisor-env`, which bash loads through `BASH_ENV`. It checks exit statuses, startup retries, failed logins, and the last-good-move directory. Only sleeps of the main process move the virtual clock.
 
 `auth_backoff.bats` checks the login delay, its reset, its use across command substitutions, the retained session after a failed login, and the login count in one hour of an activity hold.

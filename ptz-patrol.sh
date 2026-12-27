@@ -89,6 +89,8 @@ exit_slowly() {
 
 api_init || exit_slowly "Cannot initialize"
 _STATUS_VERSION=$(get_install_version)
+# api_cleanup removes this file.
+_DISCOVER_SKIPPED_FILE="$_COOKIE_TEMP.skipped"
 
 # The first upgrade from an older version runs the older installer, which does
 # not make the config private. The file holds the NVR password and the webhook

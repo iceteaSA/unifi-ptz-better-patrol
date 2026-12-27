@@ -4,6 +4,41 @@
 SCRIPT_DIR="${SCRIPT_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
 source "$SCRIPT_DIR/api.sh"
 
+_DISCOVER_PTZ_FILTER='
+  def is_ptz_camera:
+    (.featureFlags.isPtz // false) or
+    (.featureFlags.canPtz // false) or
+    ((.type // "") | test("PTZ"; "i"));
+'
+
+# The daemon sets this path. Discovery runs in a command substitution there, so a
+# file must keep the set of skipped cameras. If the path is empty, no file is made.
+_DISCOVER_SKIPPED_FILE=""
+
+# Log the PTZ cameras that discovery skips, if their set is not the same as in the
+# file. The log lines go to stderr, because callers capture stdout.
+_discover_log_skipped() {
+  local rows id state name ids="" last=""
+  # Bash joins adjacent tabs when it reads a row, so no field can be empty.
+  rows=$(printf '%s' "$1" | jq -r "$_DISCOVER_PTZ_FILTER"'
+    def text($default): (. // "") | tostring | if test("\\S") then . else $default end;
+    map(select(.state != "CONNECTED" and is_ptz_camera)) | sort_by(.id) | .[]
+    | [(.id | text("no id")), (.state | text("UNKNOWN")), (.name | text("(unnamed)"))] | @tsv
+  ' 2>/dev/null) || return 0
+  if [[ -n "$rows" ]]; then
+    while IFS=$'\t' read -r id state name; do ids+="$id "; done <<< "$rows"
+  fi
+  if [[ -n "$_DISCOVER_SKIPPED_FILE" ]]; then
+    if [[ -f "$_DISCOVER_SKIPPED_FILE" ]]; then last=$(< "$_DISCOVER_SKIPPED_FILE"); fi
+    [[ "$ids" != "$last" ]] || return 0
+    ( umask 077; printf '%s' "$ids" > "$_DISCOVER_SKIPPED_FILE" ) 2>/dev/null || true
+  fi
+  [[ -n "$rows" ]] || return 0
+  while IFS=$'\t' read -r id state name; do
+    log "main" "warn" "$name ($id): state $state — skipped by discovery" >&2
+  done <<< "$rows"
+}
+
 # Returns JSON array of PTZ cameras with their presets and position data.
 # Presets are fetched from the per-camera /ptz/preset endpoint because
 # ptzPresetPositions on the camera object is empty on many firmware versions.
@@ -11,16 +46,12 @@ discover_ptz_cameras() {
   local all_cameras
   all_cameras=$(api_get_with_retry "/cameras" 3 5) || { echo "[]"; return 1; }
 
+  _discover_log_skipped "$all_cameras"
+
   # First pass: extract connected PTZ cameras (no presets yet)
   local ptz_cameras
-  ptz_cameras=$(printf '%s' "$all_cameras" | jq '
-    [.[] | select(
-      .state == "CONNECTED" and (
-        (.featureFlags.isPtz // false) or
-        (.featureFlags.canPtz // false) or
-        ((.type // "") | test("PTZ"; "i"))
-      )
-    ) | {
+  ptz_cameras=$(printf '%s' "$all_cameras" | jq "$_DISCOVER_PTZ_FILTER"'
+    [.[] | select(.state == "CONNECTED" and is_ptz_camera) | {
       id,
       name,
       type,
