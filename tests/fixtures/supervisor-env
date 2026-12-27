@@ -2,6 +2,10 @@
 # Loaded through BASH_ENV by the real ptz-patrol.sh. Only main-process sleeps
 # move the shared clock, so the camera subshell cannot change the timeline.
 # SUP_LOGIN_FAILS and SUP_CHILD_LOGIN_FAILS are space-separated login numbers.
+# SUP_CAMERAS is the number of cameras. SUP_STOP_PATROLS stops the service when
+# that number of cameras patrol. SUP_SESSION_LOST=1 removes the main session
+# after the first camera list, so camera processes have no session to copy.
+# SUP_LIST_401 is the number of the camera list request that gets HTTP 401.
 
 printf() {
   if [[ "${1:-}" == -v && "${3:-}" == '%(%s)T' ]]; then
@@ -52,6 +56,8 @@ sleep() {
   if [[ "${SUP_CHILD_DIES:-0}" == 1 ]]; then sup_wait_for_children; fi
   sup_count sleep
   if [[ -n "${SUP_STOP_ON:-}" && "$(< "$SUP_DIR/trace")" == *"$SUP_STOP_ON"* ]]; then sup_stop; fi
+  local -a patrols=("$SUP_DIR"/patrol-cam*)
+  if [[ -n "${SUP_STOP_PATROLS:-}" && -e "${patrols[0]}" ]] && (( ${#patrols[@]} >= SUP_STOP_PATROLS )); then sup_stop; fi
   if (( SUP_COUNT > ${SUP_SLEEP_LIMIT:-40} )); then
     builtin printf 'limit\n' >> "$SUP_DIR/trace"
     # A camera process that stays alive would keep the output of the test open.
@@ -100,16 +106,26 @@ curl() {
       sup_count cameras
       local state=CONNECTED
       (( SUP_COUNT > ${SUP_CAMERAS_LATE:-0} )) || state=DISCONNECTED
+      [[ "$SUP_COUNT" != "${SUP_LIST_401:-}" ]] || code=401
       builtin printf 'cameras %s %s\n' "$SUP_COUNT" "$state" >> "$SUP_DIR/trace"
       body="[{\"id\":\"cam1\",\"name\":\"Cam\",\"state\":\"$state\",\"featureFlags\":{\"isPtz\":true}}]"
+      local number
+      for (( number = 2; number <= ${SUP_CAMERAS:-1}; number++ )); do
+        body="${body%]},{\"id\":\"cam$number\",\"name\":\"Cam$number\",\"state\":\"$state\",\"featureFlags\":{\"isPtz\":true}}]"
+      done
+      if [[ "${SUP_SESSION_LOST:-0}" == 1 && "$SUP_COUNT" == 1 ]]; then rm -f "$(< "$SUP_DIR/main-cookie")"; fi
       ;;
     */ptz/preset)
       body='[{"slot":0,"ptz":{"pan":1,"tilt":1,"zoom":0}},{"slot":1,"ptz":{"pan":1,"tilt":1,"zoom":0}}]'
       [[ "${SUP_NO_PRESETS:-0}" == 0 ]] || body='[]'
       ;;
     */ptz/position) body='{"steps":{"pan":1,"tilt":1,"zoom":0}}' ;;
-    */goto/*) builtin printf 'goto %s\n' "${url##*/}" >> "$SUP_DIR/trace" ;;
-    */api/cameras/cam1) body='{"id":"cam1","name":"Cam","state":"CONNECTED"}' ;;
+    */goto/*)
+      builtin printf 'goto %s\n' "${url##*/}" >> "$SUP_DIR/trace"
+      url=${url%/ptz/*}
+      : > "$SUP_DIR/patrol-${url##*/}"
+      ;;
+    */api/cameras/cam[0-9]) body="{\"id\":\"${url##*/}\",\"name\":\"Cam\",\"state\":\"CONNECTED\"}" ;;
   esac
   [[ -z "$headers" ]] || builtin printf 'HTTP/1.1 %s X\r\nx-csrf-token: c\r\n' "$code" > "$headers"
   if [[ -z "$out" ]]; then

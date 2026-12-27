@@ -5,6 +5,8 @@
 
 SCRIPT_DIR="${SCRIPT_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
 CONFIG_FILE="${CONFIG_FILE:-$SCRIPT_DIR/config.json}"
+LOGIN_LIMIT_DIR="${LOGIN_LIMIT_DIR:-/run/ptz-patrol}"
+UPTIME_FILE="${UPTIME_FILE:-/proc/uptime}"
 
 # --- Private globals (per-process after fork) ---
 _COOKIE_TEMP=""
@@ -22,6 +24,12 @@ _AUTH_GOOD_AT=0
 _AUTH_LOG_AT=0
 _AUTH_DENIED=""
 _AUTH_UNSAVED=0
+_LOGIN_SLOT_WAIT=0
+_LOGIN_PENDING=""
+_LOGIN_LIMIT_WARNED=0
+_SESSION_COOKIE=""
+_SESSION_HEADERS=""
+_SESSION_GOOD_AT=0
 _LAST_HTTP_CODE=0
 _LAST_CURL_RC=0
 _LAST_BODY=""
@@ -48,9 +56,10 @@ api_init() {
   fi
   # A child must not remove inherited parent files if it cannot initialize.
   _COOKIE_TEMP=""; _HEADERS_TEMP=""; _AUTH_HEADERS_TEMP=""; _BODY_TEMP=""
-  # A camera process must not use the login state of the main process.
+  # A camera process must not use the login delay of the main process.
   _API_OWNER_PID=$BASHPID
   _AUTH_NEXT=0; _AUTH_DELAY=0; _AUTH_GOOD_AT=0; _AUTH_LOG_AT=0; _AUTH_DENIED=""; _AUTH_UNSAVED=0
+  _LOGIN_SLOT_WAIT=0; _LOGIN_PENDING=""; _LOGIN_LIMIT_WARNED=0
   trap 'api_cleanup' EXIT
   _COOKIE_TEMP=$(mktemp /tmp/ptz-patrol-cookie-XXXXXX) || return 1
   _HEADERS_TEMP=$(mktemp /tmp/ptz-patrol-headers-XXXXXX) || return 1
@@ -62,7 +71,7 @@ api_init() {
 api_cleanup() {
   rm -f "$_COOKIE_TEMP" "$_HEADERS_TEMP" "$_AUTH_HEADERS_TEMP" "$_BODY_TEMP"
   # An empty base path means that api_init did not make these files.
-  [[ -z "$_COOKIE_TEMP" ]] || rm -f "$_COOKIE_TEMP.new" "$_COOKIE_TEMP.wait"
+  [[ -z "$_COOKIE_TEMP" ]] || rm -f "$_COOKIE_TEMP.new" "$_COOKIE_TEMP.wait" "$_COOKIE_TEMP.nolimit"
   [[ -z "$_AUTH_HEADERS_TEMP" ]] || rm -f "$_AUTH_HEADERS_TEMP.new"
   local pids
   pids=$(jobs -p)
@@ -218,16 +227,98 @@ _api_auth_store_state() {
   return 1
 }
 
-# Log in, or return 1 without a request while the delay after a failure runs.
-# Repeated logins can keep a rate limit active, and an activity hold has no
-# other backoff.
+# Protect counts the logins of each user, and it rejected the sixth login in
+# 4 seconds. This limit is lower, so that other clients of the user can log in.
+LOGIN_LIMIT=4
+LOGIN_LIMIT_SECONDS=60
+# curl stops a login request after this time.
+LOGIN_MAX_SECONDS=10
+
+# Take a slot for one login request from the limit that all processes on this
+# host share. Returns 1 if no slot is free, with the seconds to the next one in
+# _LOGIN_SLOT_WAIT. Returns 2 if the lock or the ledger is not usable.
+_api_login_slot() { _api_login_lock reserve; }
+
+# Write the time at which the request returned. If this fails, the reservation
+# stays and blocks its slot for longer.
+_api_login_finish() { _api_login_lock finish; }
+
+_api_login_lock() {
+  local lock_fd rc=0
+  [[ -d "$LOGIN_LIMIT_DIR" ]] || ( umask 022; mkdir -p "$LOGIN_LIMIT_DIR" ) 2>/dev/null || return 2
+  { exec {lock_fd}>>"$LOGIN_LIMIT_DIR/login.lock"; } 2>/dev/null || return 2
+  # A holder needs only milliseconds. The timeout is for a holder that stopped.
+  if flock -w 2 "$lock_fd" 2>/dev/null; then _api_login_ledger "$1" || rc=$?; else rc=2; fi
+  exec {lock_fd}>&-
+  return "$rc"
+}
+
+# The caller holds the lock. Argument: reserve or finish.
+# The ledger has one line for each request, with the uptime in seconds. A step of
+# the wall clock does not change the uptime, and a boot clears /run.
+#   pending TIME PID  a reservation. Protect can get the request until curl stops
+#                     it, so the line also counts for LOGIN_MAX_SECONDS.
+#   TIME              the return of a request, which is not before Protect got it.
+_api_login_ledger() {
+  local ledger="$LOGIN_LIMIT_DIR/logins" now line time keep free=0
+  local row='^(pending )?(0|[1-9][0-9]{0,11})( [0-9]+)?$'
+  local -a lines=() used=()
+  if [[ -e "$ledger" ]]; then
+    [[ -f "$ledger" ]] || return 2
+    { mapfile -t lines < "$ledger"; } 2>/dev/null || return 2
+  fi
+  { read -r now _ < "$UPTIME_FILE"; } 2>/dev/null || return 2
+  now=${now%%.*}
+  [[ "$now" =~ ^(0|[1-9][0-9]{0,11})$ ]] || return 2
+  for line in "${lines[@]}"; do
+    [[ "$line" =~ $row ]] || continue
+    if [[ "$1" == finish && "$line" == "$_LOGIN_PENDING" ]]; then _LOGIN_PENDING=""; continue; fi
+    time=${BASH_REMATCH[2]} keep=$LOGIN_LIMIT_SECONDS
+    [[ "$line" != pending* ]] || keep=$(( LOGIN_LIMIT_SECONDS + LOGIN_MAX_SECONDS ))
+    # A time later than the uptime is from a different boot.
+    (( time <= now && now - time <= keep )) || continue
+    used+=("$line")
+    # Times are in whole seconds, so a slot is free only after the full window.
+    time=$(( time + keep + 1 ))
+    if (( free == 0 || time < free )); then free=$time; fi
+  done
+  if [[ "$1" == finish ]]; then
+    used+=("$now")
+  elif (( ${#used[@]} >= LOGIN_LIMIT )); then
+    _LOGIN_SLOT_WAIT=$(( free - now ))
+    return 1
+  else
+    _LOGIN_PENDING="pending $now $BASHPID"
+    used+=("$_LOGIN_PENDING")
+  fi
+  # The rename keeps the old requests if the write fails, for example on a full disk.
+  if ! { printf '%s\n' "${used[@]}" > "$ledger.tmp" && mv -f "$ledger.tmp" "$ledger"; } 2>/dev/null; then
+    rm -f "$ledger.tmp" 2>/dev/null
+    return 2
+  fi
+}
+
+# Write the warning one time for each process. Callers can discard the output of a
+# command substitution, so that only leaves the mark file. api_ensure_auth then
+# writes the warning in the process itself.
+_api_login_limit_warn() {
+  [[ "$_LOGIN_LIMIT_WARNED" == 0 && "$BASHPID" == "$_API_OWNER_PID" ]] || return 0
+  _LOGIN_LIMIT_WARNED=1
+  log "api" "warn" "Cannot use the shared login limit in $LOGIN_LIMIT_DIR — only the login delay of each process applies" >&2
+}
+
+# Log in, or return 1 without a request while the delay after a failure runs or
+# the shared limit has no free slot. Repeated logins can keep a rate limit
+# active, and an activity hold has no other backoff.
 api_auth() {
+  _LOGIN_SLOT_WAIT=0
   _api_auth_read_state
   if (( _AUTH_WAIT > 0 )); then
     log "api" "debug" "Login delayed after a failure — next attempt in ${_AUTH_WAIT}s"
     return 1
   fi
-  local now delay=$(( _AUTH_DELAY > 0 ? _AUTH_DELAY * 2 : 10 ))
+  local now rc=0 old_delay=$_AUTH_DELAY old_next=$_AUTH_NEXT
+  local delay=$(( _AUTH_DELAY > 0 ? _AUTH_DELAY * 2 : 10 ))
   (( delay <= 300 )) || delay=300
   printf -v now '%(%s)T' -1
   # Store the delay before the request, so that a full disk cannot remove the limit.
@@ -237,7 +328,15 @@ api_auth() {
     log "api" "debug" "Login not sent — cannot store the login delay"
     return 1
   fi
-  if ! _api_login; then
+  _api_login || rc=$?
+  if (( rc == 2 )); then
+    # No login failed, so the delay after a failure must not grow.
+    _AUTH_DELAY=$old_delay; _AUTH_NEXT=$old_next; _AUTH_WAIT=$_LOGIN_SLOT_WAIT
+    _api_auth_store_state || true
+    log "api" "debug" "Login delayed by the shared limit ($LOGIN_LIMIT in ${LOGIN_LIMIT_SECONDS}s) — next free slot in ${_LOGIN_SLOT_WAIT}s"
+    return 1
+  fi
+  if (( rc != 0 )); then
     _LAST_AUTH=0
     printf -v now '%(%s)T' -1
     _AUTH_NEXT=$(( now + delay ))
@@ -264,18 +363,28 @@ _api_jar_has_cookie() {
 }
 
 # Write the new session to separate files. Protect can still accept the old
-# session, so a failed login must not remove it.
+# session, so a failed login must not remove it. Returns 2 without a request if
+# the shared limit has no free slot.
 _api_login() {
-  local response payload curl_rc=0 token csrf_token
+  local response payload curl_rc=0 token csrf_token slot=0
   ( umask 077; : > "$_COOKIE_TEMP.new" && : > "$_AUTH_HEADERS_TEMP.new" ) || return 1
   : > "$_HEADERS_TEMP"
   payload=$(jq -nc --rawfile u <(printf '%s' "$_USERNAME") --rawfile p <(printf '%s' "$_PASSWORD") \
     '{username:$u, password:$p, rememberMe:true, token:""}') || return 1
+  # Take the slot after the setup, so that a login that is not sent does not use one.
+  _api_login_slot || slot=$?
+  (( slot != 1 )) || return 2
+  if (( slot != 0 )); then
+    ( umask 077; : > "$_COOKIE_TEMP.nolimit" ) 2>/dev/null || true
+    _api_login_limit_warn
+  fi
   # curl can replace the cookie file, so the umask also applies to curl.
-  response=$(umask 077; curl -q -k --connect-timeout 3 --max-time 10 -D "$_HEADERS_TEMP" -c "$_COOKIE_TEMP.new" -s -X POST \
+  response=$(umask 077; curl -q -k --connect-timeout 3 --max-time "$LOGIN_MAX_SECONDS" -D "$_HEADERS_TEMP" -c "$_COOKIE_TEMP.new" -s -X POST \
     -H "Content-Type: application/json" \
     --data-binary @- \
     "$_NVR_ADDRESS/api/auth/login" <<< "$payload") || curl_rc=$?
+  # The lock is not held during the request, so other processes do not wait for it.
+  (( slot != 0 )) || _api_login_finish || true
   if (( curl_rc != 0 )); then
     log "api" "error" "Auth failed — login request error (curl rc $curl_rc)"
     return 1
@@ -332,7 +441,7 @@ _api_auth_key() {
 # cause. That endpoint then waits 600 seconds. Other endpoints wait 60 seconds,
 # so a session that ends is replaced soon.
 _api_reauth() {
-  local method=$1 url=$2 code=$3 now interval=60 reason
+  local method=$1 url=$2 code=$3 now interval=60 reason denied
   _api_auth_key "$url"
   _api_auth_read_state
   printf -v now '%(%s)T' -1
@@ -343,12 +452,19 @@ _api_reauth() {
     reason="last login was good $(( now - _AUTH_GOOD_AT ))s ago, no new login"
   else
     log "api" "warn" "Auth error on $method $url (HTTP $code) — re-authenticating"
+    denied=$_AUTH_DENIED
     if [[ " $_AUTH_DENIED " != *" $_AUTH_KEY "* ]]; then
       _AUTH_DENIED+="${_AUTH_DENIED:+ }$_AUTH_KEY"
       _api_auth_store_state || true
     fi
-    api_auth
-    return
+    api_auth && return 0
+    # Without a login request, there is no proof that a login cannot correct
+    # this endpoint. The 600-second wait must not start.
+    if (( _LOGIN_SLOT_WAIT > 0 )); then
+      _AUTH_DENIED=$denied
+      _api_auth_store_state || true
+    fi
+    return 1
   fi
   if (( now - _AUTH_LOG_AT >= 60 || now < _AUTH_LOG_AT )); then
     _AUTH_LOG_AT=$now
@@ -379,15 +495,47 @@ api_auth_until_ready() {
   local attempt=0 delay
   until api_auth; do
     attempt=$(( attempt + 1 ))
-    # Sleep for the login delay itself, so that the next attempt sends a request.
+    # Sleep for the wait itself, so that the next attempt can send a request.
     _api_auth_read_state
-    delay=$(( _AUTH_WAIT > 0 ? _AUTH_WAIT : 10 ))
+    delay=$(( _AUTH_WAIT > 0 ? _AUTH_WAIT : _LOGIN_SLOT_WAIT > 0 ? _LOGIN_SLOT_WAIT : 10 ))
     log "api" "warn" "Auth attempt $attempt failed — retrying in ${delay}s"
     sleep "$delay"
   done
 }
 
+# Keep the session of this process in memory for a camera process that starts
+# next. Files could change while the camera process copies them.
+api_save_session() {
+  _api_auth_read_state
+  _SESSION_GOOD_AT=$_AUTH_GOOD_AT
+  # A login in a command substitution cannot set _LAST_AUTH in this process.
+  # After a failed login, _LAST_AUTH must stay 0, so that this process tries again.
+  (( _AUTH_DELAY > 0 )) || _LAST_AUTH=$_AUTH_GOOD_AT
+  { _SESSION_COOKIE=$(< "$_COOKIE_TEMP"); } 2>/dev/null || _SESSION_COOKIE=""
+  { _SESSION_HEADERS=$(< "$_AUTH_HEADERS_TEMP"); } 2>/dev/null || _SESSION_HEADERS=""
+}
+
+# Start this process with the saved session, in its own files from api_init.
+# Returns 1 if the session is not complete, and then this process must log in.
+# The renewal time and the 60-second limit apply to the age of the session.
+api_use_session() {
+  local headers=$'^TOKEN: [^[:space:]]+\nX-CSRF-Token: [^[:space:]]+$'
+  if [[ "$_SESSION_HEADERS" =~ $headers ]] &&
+      { printf '%s\n' "$_SESSION_COOKIE" > "$_COOKIE_TEMP"; } 2>/dev/null &&
+      _api_jar_has_cookie "$_COOKIE_TEMP" &&
+      { printf '%s\n' "$_SESSION_HEADERS" > "$_AUTH_HEADERS_TEMP"; } 2>/dev/null; then
+    _AUTH_GOOD_AT=$_SESSION_GOOD_AT; _LAST_AUTH=$_SESSION_GOOD_AT
+    log "api" "info" "Started with a copy of the main session"
+    return 0
+  fi
+  # A session with only one of its parts must not stay.
+  { : > "$_COOKIE_TEMP"; : > "$_AUTH_HEADERS_TEMP"; } 2>/dev/null || true
+  log "api" "warn" "No usable copy of the main session — this process logs in"
+  return 1
+}
+
 api_ensure_auth() {
+  [[ ! -e "$_COOKIE_TEMP.nolimit" ]] || _api_login_limit_warn
   local now; now=$(date +%s)
   if (( now - _LAST_AUTH >= _REAUTH_SECONDS )); then
     api_auth

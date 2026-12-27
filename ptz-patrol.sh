@@ -233,13 +233,17 @@ launch_patrol_for_camera() {
     fi
   fi
 
+  # Protect limits the logins of a user, so a camera process does not log in at
+  # its start. It gets a copy of the session that read the camera list.
+  api_save_session
+
   # Each camera gets its own subshell with independent auth and temp files.
   # The restart wrapper ensures a single API error doesn't permanently kill
   # a camera's patrol — it just restarts after a delay.
   (
-    # Fresh init for this subprocess (own cookie jar, own auth token)
+    # Fresh init for this subprocess (own cookie jar and auth headers)
     api_init
-    api_auth_until_ready
+    api_use_session || api_auth_until_ready
 
     while true; do
       rc=0

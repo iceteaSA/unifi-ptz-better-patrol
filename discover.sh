@@ -168,7 +168,12 @@ get_install_version() {
 
 set -euo pipefail
 api_init
-api_auth
+if ! api_auth; then
+  # The debug line of the shared limit is not visible at the default log level.
+  (( _LOGIN_SLOT_WAIT == 0 )) ||
+    log "api" "error" "The shared login limit has no free slot — run this command again in ${_LOGIN_SLOT_WAIT}s"
+  exit 1
+fi
 
 echo "=== Discovering PTZ cameras — ptz-patrol $(get_install_version) ==="
 cameras=$(discover_ptz_cameras)
