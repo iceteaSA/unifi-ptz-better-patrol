@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.10.2](https://github.com/iceteaSA/unifi-ptz-better-patrol/compare/v1.10.1...v1.10.2) (2026-12-27)
+
+
+### Bug Fixes
+
+* keep log lines out of captured API data ([#54](https://github.com/iceteaSA/unifi-ptz-better-patrol/issues/54)) ([d012483](https://github.com/iceteaSA/unifi-ptz-better-patrol/commit/d01248344a9ad4afbb0239406338138a00fb5340))
+
 ## [1.10.1](https://github.com/iceteaSA/unifi-ptz-better-patrol/compare/v1.10.0...v1.10.1) (2026-12-27)
 
 
