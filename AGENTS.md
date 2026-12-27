@@ -91,8 +91,8 @@ discover.sh   -> api.sh
   `X-CSRF-Token:` header (from the login *response header*), and the cookie jar. `curl -k`
   everywhere — the NVR cert is self-signed; do not "fix" this.
 - Re-auth is time-based: `api_ensure_auth` logs in again after `reauth_seconds` (default 3600).
-  After a 401 or 403, the retry wrappers also try to log in again. `_api_reauth` sends no login
-  if the last good login was less than 60 seconds ago. For an endpoint that a login did not
+  After a 401 or 403, the retry wrappers also try to log in again. But they send no login
+  if the last good login was less than 60 seconds ago (`_api_reauth`). For an endpoint that a login did not
   correct, this time is 600 seconds. The login delay and the shared limit can also prevent it.
 - **`ptzPresetPositions` on the camera object is empty on many firmware versions.** Presets
   must come from `GET /cameras/{id}/ptz/preset`.
