@@ -282,8 +282,8 @@ limit_quiet_fallback_probe() {
   backoff_time 1100
   # Some callers discard stderr, and the warning must not be lost there.
   captured=$(api_get_with_retry /cameras/cam1 1 0 2>/dev/null) || true
-  [[ "$captured" == *Authenticated* && "$captured" != *'Cannot use the shared login limit'* ]] ||
-    builtin printf '__captured %s\n' "$captured"
+  [[ -z "$captured" ]] || builtin printf '__captured %s\n' "$captured"
+  builtin printf '__substitution logins=%s\n' "$(backoff_logins)"
   api_ensure_auth
   builtin printf '__next_poll\n'
   backoff_time 5000

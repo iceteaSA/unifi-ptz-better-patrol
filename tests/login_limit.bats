@@ -104,6 +104,7 @@ count_lines() {
   count_lines 'Cannot use the shared login limit'
   [ "$LINES_FOUND" -eq 1 ]
   [[ "$output" == *'Cannot use the shared login limit'*'__next_poll'* ]]
+  [[ "$output" == *'__substitution logins=2'* ]]
   [[ "$output" == *'__quiet logins=3'* ]]
   [[ "$output" != *'__captured'* && "$output" != *'__left'* ]]
 }

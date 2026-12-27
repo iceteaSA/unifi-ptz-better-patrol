@@ -588,6 +588,7 @@ api_patch() {
 # GET with retry: echoes body on success and returns 0; returns 1 on failure.
 # Detects 401/403 and re-authenticates automatically.
 # Uses _LAST_BODY / _LAST_HTTP_CODE globals set by api_get() — no subshell.
+# Callers capture stdout, so log lines go to stderr. The journal gets both.
 api_get_with_retry() {
   local url=$1
   local max_retries=${2:-3}
@@ -606,14 +607,14 @@ api_get_with_retry() {
           printf '%s' "$_LAST_BODY"
           return 0
         fi
-        log "api" "warn" "GET $url returned 200 but invalid JSON (attempt $attempt/$max_retries)"
+        log "api" "warn" "GET $url returned 200 but invalid JSON (attempt $attempt/$max_retries)" >&2
         ;;
       401|403)
-        _api_reauth GET "$url" "$_LAST_HTTP_CODE" || break
+        _api_reauth GET "$url" "$_LAST_HTTP_CODE" >&2 || break
         ;;
       *)
-        log "api" "debug" "GET $url returned HTTP $_LAST_HTTP_CODE curl rc=$_LAST_CURL_RC (attempt $attempt/$max_retries)"
-        api_ensure_auth
+        log "api" "debug" "GET $url returned HTTP $_LAST_HTTP_CODE curl rc=$_LAST_CURL_RC (attempt $attempt/$max_retries)" >&2
+        api_ensure_auth >&2
         ;;
     esac
     sleep "$delay"
@@ -623,7 +624,7 @@ api_get_with_retry() {
   return 1
 }
 
-# POST with retry: returns HTTP status code
+# POST with retry: echoes the HTTP status code. Log lines go to stderr.
 api_post_with_retry() {
   local url=$1
   local max_retries=${2:-3}
@@ -641,10 +642,10 @@ api_post_with_retry() {
         return 0
         ;;
       401|403)
-        _api_reauth POST "$url" "$code" || break
+        _api_reauth POST "$url" "$code" >&2 || break
         ;;
       *)
-        log "api" "debug" "POST $url returned HTTP $code (attempt $attempt/$max_retries)"
+        log "api" "debug" "POST $url returned HTTP $code (attempt $attempt/$max_retries)" >&2
         ;;
     esac
     sleep "$delay"
