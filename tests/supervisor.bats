@@ -194,22 +194,22 @@ load supervisor_helper
 
 @test "a start and a changed set log the skipped cameras, but an equal set does not" {
   local offline='cam2:1 cam2:2 cam2:3 cam2:4 cam3:3 cam3:4 cam2:6 cam2:7'
-  local two='Cam2 (cam2): state DISCONNECTED — not patrolled until it is CONNECTED'
-  local three='Cam3 (cam3): state DISCONNECTED — not patrolled until it is CONNECTED'
+  local two='Cam2 (cam2): state DISCONNECTED — skipped by discovery'
+  local three='Cam3 (cam3): state DISCONNECTED — skipped by discovery'
   run supervisor_probe '{}' SUP_CAMERAS=3 SUP_OFFLINE="$offline" SUP_STOP_ON='cameras 2'
   [ "$status" -eq 0 ]
   assert_contains "$output" 'Found 2 PTZ camera(s)'
   assert_contains "$output" 'Cam3: patrol launched'
   assert_not_contains "$output" 'Cam2: patrol launched'
-  [ "$(grep -c 'not patrolled until' <<< "$output")" -eq 1 ]
+  [ "$(grep -c 'skipped by discovery' <<< "$output")" -eq 1 ]
   assert_contains "$output" "[WARN] [main] $two"
   run supervisor_probe '{}' SUP_CAMERAS=3 SUP_OFFLINE="$offline" SUP_STOP_ON='cameras 4'
   [ "$status" -eq 0 ]
   assert_not_contains "$output" 'Cam2: patrol launched'
-  [ "$(grep 'not patrolled until' <<< "$output" | sed 's/.*\[main\] //')" = "$two"$'\n'"$two"$'\n'"$three" ]
+  [ "$(grep 'skipped by discovery' <<< "$output" | sed 's/.*\[main\] //')" = "$two"$'\n'"$two"$'\n'"$three" ]
   # Request 5 finds all cameras, and requests 6 and 7 find camera 2 offline again.
   run supervisor_probe '{}' SUP_CAMERAS=3 SUP_OFFLINE="$offline" SUP_STOP_ON='cameras 7'
   [ "$status" -eq 0 ]
   assert_contains "$output" 'Cam2: patrol launched'
-  [ "$(grep 'not patrolled until' <<< "$output" | sed 's/.*\[main\] //')" = "$two"$'\n'"$two"$'\n'"$three"$'\n'"$two" ]
+  [ "$(grep 'skipped by discovery' <<< "$output" | sed 's/.*\[main\] //')" = "$two"$'\n'"$two"$'\n'"$three"$'\n'"$two" ]
 }

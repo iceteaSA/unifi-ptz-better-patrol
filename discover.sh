@@ -11,25 +11,31 @@ _DISCOVER_PTZ_FILTER='
     ((.type // "") | test("PTZ"; "i"));
 '
 
+# The daemon sets this path. Discovery runs in a command substitution there, so a
+# file must keep the set of skipped cameras. If the path is empty, no file is made.
+_DISCOVER_SKIPPED_FILE=""
+
 # Log the PTZ cameras that discovery skips, if their set is not the same as in the
-# last discovery. Discovery runs in a command substitution, so a file keeps the
-# set and the log lines go to stderr. api_init makes a new file name at each start.
+# file. The log lines go to stderr, because callers capture stdout.
 _discover_log_skipped() {
-  local rows id state name ids="" last="" file=""
+  local rows id state name ids="" last=""
+  # Bash joins adjacent tabs when it reads a row, so no field can be empty.
   rows=$(printf '%s' "$1" | jq -r "$_DISCOVER_PTZ_FILTER"'
+    def text($default): (. // "") | tostring | if test("\\S") then . else $default end;
     map(select(.state != "CONNECTED" and is_ptz_camera)) | sort_by(.id) | .[]
-    | [.id, (.state // "UNKNOWN"), (.name // "(unnamed)")] | @tsv
+    | [(.id | text("no id")), (.state | text("UNKNOWN")), (.name | text("(unnamed)"))] | @tsv
   ' 2>/dev/null) || return 0
-  [[ -z "${_COOKIE_TEMP:-}" ]] || file="$_COOKIE_TEMP.skipped"
   if [[ -n "$rows" ]]; then
     while IFS=$'\t' read -r id state name; do ids+="$id "; done <<< "$rows"
   fi
-  if [[ -n "$file" && -f "$file" ]]; then last=$(< "$file"); fi
-  [[ "$ids" != "$last" ]] || return 0
-  if [[ -n "$file" ]]; then { printf '%s' "$ids" > "$file"; } 2>/dev/null || true; fi
+  if [[ -n "$_DISCOVER_SKIPPED_FILE" ]]; then
+    if [[ -f "$_DISCOVER_SKIPPED_FILE" ]]; then last=$(< "$_DISCOVER_SKIPPED_FILE"); fi
+    [[ "$ids" != "$last" ]] || return 0
+    ( umask 077; printf '%s' "$ids" > "$_DISCOVER_SKIPPED_FILE" ) 2>/dev/null || true
+  fi
   [[ -n "$rows" ]] || return 0
   while IFS=$'\t' read -r id state name; do
-    log "main" "warn" "$name ($id): state $state — not patrolled until it is CONNECTED" >&2
+    log "main" "warn" "$name ($id): state $state — skipped by discovery" >&2
   done <<< "$rows"
 }
 

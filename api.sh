@@ -743,28 +743,33 @@ _LAST_SMART_INFERRED=0
 _LAST_ACTIVITY_KNOWN=0
 _LAST_CAM_NAME=""
 
-# The last state that Protect gave for the camera of this process, the time of
-# its last change, and the time of its last log line.
+# The last state that Protect gave for the camera of this process, and the uptime
+# of its last change and of its last log line. An empty time is not known.
 _CAM_STATE=CONNECTED
-_CAM_STATE_SINCE=0
-_CAM_STATE_LOG_AT=0
+_CAM_STATE_SINCE=""
+_CAM_STATE_LOG_AT=""
 
 # An offline camera gets a poll each few seconds, possibly for days. Log each
-# change of state, and then one line each 300 seconds.
+# change of state, and then one line each 300 seconds. The times are uptimes,
+# because a step of the wall clock could stop the lines for days.
 _api_log_camera_state() {
-  local tag=$1 state=$2 now
+  local tag=$1 state=$2 now="" lasted=""
   [[ "$state" != CONNECTED || "$_CAM_STATE" != CONNECTED ]] || return 0
-  printf -v now '%(%s)T' -1
+  { read -r now _ < "$UPTIME_FILE"; } 2>/dev/null || now=""
+  now=${now%%.*}
+  [[ "$now" =~ ^(0|[1-9][0-9]{0,11})$ ]] || now=""
+  [[ -z "$now" || -z "$_CAM_STATE_SINCE" ]] || lasted=" for $(( now - _CAM_STATE_SINCE ))s"
   if [[ "$state" == CONNECTED ]]; then
-    log "$tag" "info" "Camera state=CONNECTED again — was $_CAM_STATE for $(( now - _CAM_STATE_SINCE ))s"
+    log "$tag" "info" "Camera state=CONNECTED again — was $_CAM_STATE$lasted"
   elif [[ "$state" != "$_CAM_STATE" ]]; then
     log "$tag" "warn" "Camera state=$state — treating as active"
-  elif (( now - _CAM_STATE_LOG_AT >= 300 )); then
-    log "$tag" "warn" "Camera state=$state for $(( now - _CAM_STATE_SINCE ))s — treating as active"
-  else
+  elif [[ -n "$lasted" ]] && (( now - _CAM_STATE_LOG_AT >= 300 )); then
+    log "$tag" "warn" "Camera state=$state$lasted — treating as active"
+  elif [[ -n "$_CAM_STATE_SINCE" ]]; then
     return 0
   fi
-  [[ "$state" == "$_CAM_STATE" ]] || _CAM_STATE_SINCE=$now
+  # If the change had no readable uptime, count from the first one after it.
+  [[ "$state" == "$_CAM_STATE" && -n "$_CAM_STATE_SINCE" ]] || _CAM_STATE_SINCE=$now
   _CAM_STATE=$state
   _CAM_STATE_LOG_AT=$now
 }

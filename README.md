@@ -761,7 +761,7 @@ journalctl -u ptz-patrol.service -p warning                # Warnings and errors
 
 ### A camera does not patrol after it goes offline
 
-Look in the journal with `journalctl -u ptz-patrol.service`. Discovery writes `state DISCONNECTED — not patrolled until it is CONNECTED` with the `main` tag for each PTZ camera that it skips. A patrol that holds for an offline camera writes `Camera state=DISCONNECTED` with the camera id.
+Look in the journal with `journalctl -u ptz-patrol.service`. Discovery writes `state DISCONNECTED — skipped by discovery` with the `main` tag for each PTZ camera that is not connected. A patrol that holds for an offline camera writes `Camera state=DISCONNECTED` with the camera id.
 
 ### Protect reports smart detection with no open smart event
 
