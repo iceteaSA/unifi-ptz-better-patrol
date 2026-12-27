@@ -494,11 +494,16 @@ _api_auth_accepted() {
 api_auth_until_ready() {
   local attempt=0 delay
   until api_auth; do
-    attempt=$(( attempt + 1 ))
     # Sleep for the wait itself, so that the next attempt can send a request.
     _api_auth_read_state
     delay=$(( _AUTH_WAIT > 0 ? _AUTH_WAIT : _LOGIN_SLOT_WAIT > 0 ? _LOGIN_SLOT_WAIT : 10 ))
-    log "api" "warn" "Auth attempt $attempt failed — retrying in ${delay}s"
+    if (( _LOGIN_SLOT_WAIT > 0 )); then
+      # No request was sent, so this is not a failed login.
+      log "api" "warn" "The shared login limit has no free slot — retrying in ${delay}s"
+    else
+      attempt=$(( attempt + 1 ))
+      log "api" "warn" "Auth attempt $attempt failed — retrying in ${delay}s"
+    fi
     sleep "$delay"
   done
 }
