@@ -76,8 +76,9 @@ discover.sh   -> api.sh
   small `jq`/`date` invocations.
 - `date -d "yesterday" || date -v-1d` (GNU/BSD fallback) and `LC_ALL=C date +%a` (locale-proof
   day names) exist on purpose in the schedule code.
-- `install.sh` writes `/data/on_boot.d/10-ptz-patrol.sh` so a firmware update (which wipes
-  `/etc` and apt packages) re-bootstraps via `install.sh --bootstrap`.
+- The systemd unit stayed installed in the firmware update that we measured. `install.sh` also
+  writes `/data/on_boot.d/10-ptz-patrol.sh`, which runs `install.sh --bootstrap`. This hook is
+  only for systems that run `/data/on_boot.d`. The recorders that we measured do not use it.
 - `ptz-patrol.service` unsets proxy environment settings to prevent proxy exposure of
   webhook and NVR traffic.
 
@@ -171,7 +172,8 @@ Break these and the camera ends up in a wrong state that nothing corrects.
 - Concurrency model: each camera has one background subshell with its **own** `api_init`,
   cookie jar, header file and temp files. A camera process starts on a private copy of the
   main session (`api_save_session`, `api_use_session`). It logs in at its start only if it
-  cannot use the copy. Each process then does its own hourly login.
+  cannot use the copy. Each process then logs in again for its own
+  session, each hour by default (`reauth_seconds`).
 - All processes on the recorder share the login limit in `/run/ptz-patrol/`: a maximum of
   4 login requests in 60 seconds. If the files of the limit are not usable, only the login
   delay of each process applies.
