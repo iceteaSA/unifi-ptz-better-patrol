@@ -2,7 +2,7 @@
 
 # shellcheck source=/dev/null
 source "$BATS_TEST_DIRNAME/auth_security_helper.bash"
-# The auth helper replaces log. These tests need the real one, with its format.
+# The auth helper replaces log. These tests use the function from api.sh, with its format.
 # shellcheck source=/dev/null
 source "$BATS_TEST_DIRNAME/../discover.sh"
 api_load_config() { :; }
@@ -14,6 +14,7 @@ body_prepare() {
   BODY_REPLIES="$BATS_TEST_TMPDIR/replies"
   builtin printf '%s\n' "$@" > "$BODY_REPLIES"
   # Bats must not get the EXIT trap of api_init.
+  # shellcheck disable=SC2329 # api_init calls this stub.
   trap() { :; }
   auth_init
   unset -f trap

@@ -102,7 +102,7 @@ camera, and a missing, `null` or `true` value patrols it.
 
 `auth_backoff.bats` checks the login delay, its reset, its use across command substitutions, the retained session after a failed login, and the login count in one hour of an activity hold.
 
-`log_body.bats` checks that log lines go to stderr and not into a captured API body or HTTP code. `log_body_helper.bash` supplies a queue of replies and keeps the real `log` function.
+`log_body.bats` checks that log lines go to stderr and not into a captured API body or HTTP code. `log_body_helper.bash` supplies a queue of replies. It does not replace the `log` function.
 
 `login_limit.bats` checks the login limit that all processes share: the 60-second window, reservations of requests that did not return, failed requests, failed ledger writes, bad uptime values, the race for the last slot with the real `flock`, and the fallback with one warning. `session_copy.bats` checks the session copy of a camera process, its faults, and six renewals at the same time. `login_limit_helper.bash` supplies a virtual clock and a ledger in the temp directory of each test. `supervisor.bats` counts the login requests of a start with five cameras.
 

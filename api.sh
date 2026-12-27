@@ -588,7 +588,7 @@ api_patch() {
 # GET with retry: echoes body on success and returns 0; returns 1 on failure.
 # Detects 401/403 and re-authenticates automatically.
 # Uses _LAST_BODY / _LAST_HTTP_CODE globals set by api_get() — no subshell.
-# Callers capture stdout, so log lines go to stderr. The journal gets both.
+# Callers capture stdout, so log lines go to stderr. The journal gets the two streams.
 api_get_with_retry() {
   local url=$1
   local max_retries=${2:-3}
