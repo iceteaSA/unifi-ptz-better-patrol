@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.10.1](https://github.com/iceteaSA/unifi-ptz-better-patrol/compare/v1.10.0...v1.10.1) (2026-12-27)
+
+
+### Bug Fixes
+
+* one login at start and a shared login limit ([#52](https://github.com/iceteaSA/unifi-ptz-better-patrol/issues/52)) ([a4558dd](https://github.com/iceteaSA/unifi-ptz-better-patrol/commit/a4558dd9b5212dac4806407421dcac7a1379abcd))
+
 ## [1.10.0](https://github.com/iceteaSA/unifi-ptz-better-patrol/compare/v1.9.4...v1.10.0) (2026-12-26)
 
 
