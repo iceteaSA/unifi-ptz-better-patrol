@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.10.3](https://github.com/iceteaSA/unifi-ptz-better-patrol/compare/v1.10.2...v1.10.3) (2026-12-27)
+
+
+### Bug Fixes
+
+* name skipped cameras and limit offline log lines ([#56](https://github.com/iceteaSA/unifi-ptz-better-patrol/issues/56)) ([91a22e7](https://github.com/iceteaSA/unifi-ptz-better-patrol/commit/91a22e79ffcbbaed0377a00ba9c8cf9bc2803af9))
+
 ## [1.10.2](https://github.com/iceteaSA/unifi-ptz-better-patrol/compare/v1.10.1...v1.10.2) (2026-12-27)
 
 
