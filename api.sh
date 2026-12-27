@@ -468,9 +468,8 @@ _api_reauth() {
   fi
   if (( now - _AUTH_LOG_AT >= 60 || now < _AUTH_LOG_AT )); then
     _AUTH_LOG_AT=$now
-    # Callers discard or capture stdout. The journal also gets stderr.
     if _api_auth_store_state || [[ "$BASHPID" == "$_API_OWNER_PID" ]]; then
-      log "api" "warn" "Auth error on $method $url (HTTP $code) — $reason" >&2
+      log "api" "warn" "Auth error on $method $url (HTTP $code) — $reason"
     fi
   fi
   return 1
@@ -510,6 +509,8 @@ api_auth_until_ready() {
 
 # Keep the session of this process in memory for a camera process that starts
 # next. Files could change while the camera process copies them.
+# Side-effect: sets _LAST_AUTH of this process to the time of the last good login,
+# but not after a failed login. This changes the time of the next renewal.
 api_save_session() {
   _api_auth_read_state
   _SESSION_GOOD_AT=$_AUTH_GOOD_AT
