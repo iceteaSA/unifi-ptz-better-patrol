@@ -168,10 +168,16 @@ Break these and the camera ends up in a wrong state that nothing corrects.
   EXIT fires again after `exit 0`.
 - **Dynamic auto-tracking must be disabled on shutdown** (PATCH `[]` for every id in
   `_DYN_TRACKING_IDS`), otherwise cameras are left tracking with no supervisor.
-- Concurrency model: one background subshell per camera, each with its **own** `api_init`,
-  cookie jar, temp files and auth token. `patrol_camera` is wrapped in a restart loop
-  (exit 2 = permanent, e.g. <2 presets, retry in 300s; anything else retries in 10s).
-  A rediscovery loop reaps dead PIDs and launches newly-appeared cameras.
+- Concurrency model: each camera has one background subshell with its **own** `api_init`,
+  cookie jar, header file and temp files. A camera process starts on a private copy of the
+  main session (`api_save_session`, `api_use_session`). It logs in at its start only if it
+  cannot use the copy. Each process then does its own hourly login.
+- All processes on the recorder share the login limit in `/run/ptz-patrol/`: a maximum of
+  4 login requests in 60 seconds. If the files of the limit are not usable, only the login
+  delay of each process applies.
+- A restart loop runs `patrol_camera`. Exit 2 is permanent, for example fewer than 2 presets,
+  and the loop tries again after 300s. After all other exits, it tries again after 10s.
+  A rediscovery loop removes dead PIDs and starts processes for new cameras.
 
 ## Config
 

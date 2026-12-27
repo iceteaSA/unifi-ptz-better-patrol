@@ -31,7 +31,7 @@ Tested with: **G5 PTZ**, **G6 PTZ**, and **AI PTZ Industrial** cameras only. Oth
 - **Resilient Operation**: Automatic retry with exponential backoff, per-camera restart on errors
 - **Graceful Shutdown**: Clean SIGTERM handling with optional "go home" on service stop
 - **Re-Auth Handling**: Transparent token refresh keeps long-running patrols alive
-- **Firmware Update Survival**: `on_boot.d` hook re-bootstraps after UniFi OS updates
+- **Firmware Update Survival**: The systemd unit stayed installed in the UniFi OS update that we measured. A unit from 2026-11-19 was there after UNVR firmware 6.1.7 of 2026-11-25. The installer also writes a hook in `/data/on_boot.d`, but the recorders that we measured do not use that directory
 - **Lightweight**: ~11 MB RSS total, ~8% of one CPU core for 3 cameras
 
 > This project is built and maintained independently in spare time. If it saves you from wiring up Home Assistant automations or dealing with the terrible default patrol mode, [consider supporting it](https://ko-fi.com/H2H719VB0U).
@@ -771,7 +771,9 @@ Check for dropped messages:
 journalctl -u systemd-journald | grep 'Suppressed .* ptz-patrol'
 ```
 
-With a 1-day window, journald reports the suppression only when the next window starts. Upgrade to 1.6.1 or later. The updated unit permits 2000 lines in each 30-second window, which still limits a runaway loop. The installer replaces the unit and reloads systemd on upgrade. Bootstrap restores it after a firmware update removes the unit.
+With a 1-day window, journald reports the suppression only when the next window starts. Upgrade to version 1.6.1 or newer. The updated unit has a limit of 2000 lines in each 30-second window. This also limits a runaway loop. The installer replaces the unit and reloads systemd on upgrade.
+
+A firmware update did not remove the unit on the recorder that we measured. If the unit is missing, run `bash /data/ptz-patrol/install.sh --bootstrap`, then `systemctl start ptz-patrol`.
 
 `systemctl restart systemd-journald` clears journald's rate-limit state inside the window, but upgrading is the fix.
 
