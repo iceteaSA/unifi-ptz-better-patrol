@@ -59,6 +59,9 @@ count_lines() {
   count_lines '__sleep'
   [ "$LINES_FOUND" -eq 1 ]
   [[ "$output" == *'__sleep 31'* ]]
+  [[ "$output" == *'The shared login limit has no free slot — retrying in 31s'* ]]
+  # No request was sent, so the log must not show a failed login.
+  [[ "$output" != *'Auth attempt'* ]]
   [[ "$output" == *'__ready at=1061 logins=1'* ]]
 }
 
@@ -104,6 +107,7 @@ count_lines() {
   count_lines 'Cannot use the shared login limit'
   [ "$LINES_FOUND" -eq 1 ]
   [[ "$output" == *'Cannot use the shared login limit'*'__next_poll'* ]]
+  [[ "$output" == *'__substitution logins=2'* ]]
   [[ "$output" == *'__quiet logins=3'* ]]
   [[ "$output" != *'__captured'* && "$output" != *'__left'* ]]
 }

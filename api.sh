@@ -468,9 +468,8 @@ _api_reauth() {
   fi
   if (( now - _AUTH_LOG_AT >= 60 || now < _AUTH_LOG_AT )); then
     _AUTH_LOG_AT=$now
-    # Callers discard or capture stdout. The journal also gets stderr.
     if _api_auth_store_state || [[ "$BASHPID" == "$_API_OWNER_PID" ]]; then
-      log "api" "warn" "Auth error on $method $url (HTTP $code) — $reason" >&2
+      log "api" "warn" "Auth error on $method $url (HTTP $code) — $reason"
     fi
   fi
   return 1
@@ -494,17 +493,24 @@ _api_auth_accepted() {
 api_auth_until_ready() {
   local attempt=0 delay
   until api_auth; do
-    attempt=$(( attempt + 1 ))
     # Sleep for the wait itself, so that the next attempt can send a request.
     _api_auth_read_state
     delay=$(( _AUTH_WAIT > 0 ? _AUTH_WAIT : _LOGIN_SLOT_WAIT > 0 ? _LOGIN_SLOT_WAIT : 10 ))
-    log "api" "warn" "Auth attempt $attempt failed — retrying in ${delay}s"
+    if (( _LOGIN_SLOT_WAIT > 0 )); then
+      # No request was sent, so this is not a failed login.
+      log "api" "warn" "The shared login limit has no free slot — retrying in ${delay}s"
+    else
+      attempt=$(( attempt + 1 ))
+      log "api" "warn" "Auth attempt $attempt failed — retrying in ${delay}s"
+    fi
     sleep "$delay"
   done
 }
 
 # Keep the session of this process in memory for a camera process that starts
 # next. Files could change while the camera process copies them.
+# Side-effect: sets _LAST_AUTH of this process to the time of the last good login,
+# but not after a failed login. This changes the time of the next renewal.
 api_save_session() {
   _api_auth_read_state
   _SESSION_GOOD_AT=$_AUTH_GOOD_AT
@@ -588,6 +594,7 @@ api_patch() {
 # GET with retry: echoes body on success and returns 0; returns 1 on failure.
 # Detects 401/403 and re-authenticates automatically.
 # Uses _LAST_BODY / _LAST_HTTP_CODE globals set by api_get() — no subshell.
+# Callers capture stdout, so log lines go to stderr. The journal gets the two streams.
 api_get_with_retry() {
   local url=$1
   local max_retries=${2:-3}
@@ -606,14 +613,14 @@ api_get_with_retry() {
           printf '%s' "$_LAST_BODY"
           return 0
         fi
-        log "api" "warn" "GET $url returned 200 but invalid JSON (attempt $attempt/$max_retries)"
+        log "api" "warn" "GET $url returned 200 but invalid JSON (attempt $attempt/$max_retries)" >&2
         ;;
       401|403)
-        _api_reauth GET "$url" "$_LAST_HTTP_CODE" || break
+        _api_reauth GET "$url" "$_LAST_HTTP_CODE" >&2 || break
         ;;
       *)
-        log "api" "debug" "GET $url returned HTTP $_LAST_HTTP_CODE curl rc=$_LAST_CURL_RC (attempt $attempt/$max_retries)"
-        api_ensure_auth
+        log "api" "debug" "GET $url returned HTTP $_LAST_HTTP_CODE curl rc=$_LAST_CURL_RC (attempt $attempt/$max_retries)" >&2
+        api_ensure_auth >&2
         ;;
     esac
     sleep "$delay"
@@ -623,7 +630,7 @@ api_get_with_retry() {
   return 1
 }
 
-# POST with retry: returns HTTP status code
+# POST with retry: echoes the HTTP status code. Log lines go to stderr.
 api_post_with_retry() {
   local url=$1
   local max_retries=${2:-3}
@@ -641,10 +648,10 @@ api_post_with_retry() {
         return 0
         ;;
       401|403)
-        _api_reauth POST "$url" "$code" || break
+        _api_reauth POST "$url" "$code" >&2 || break
         ;;
       *)
-        log "api" "debug" "POST $url returned HTTP $code (attempt $attempt/$max_retries)"
+        log "api" "debug" "POST $url returned HTTP $code (attempt $attempt/$max_retries)" >&2
         ;;
     esac
     sleep "$delay"

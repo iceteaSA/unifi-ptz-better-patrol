@@ -267,11 +267,12 @@ systemctl daemon-reload || {
     exit 1
 }
 
-# Install on_boot.d hook for firmware update survival
+# This hook is only for systems that run /data/on_boot.d. The measured recorders do not
+# use it, and the systemd unit stayed installed in the measured firmware update.
 mkdir -p "$ONBOOT_DIR"
 cat > "$ONBOOT_SCRIPT" <<'BOOT'
 #!/bin/bash
-# Re-bootstrap after firmware update wipes /etc and apt packages
+# Install the dependencies and the unit again if they are missing after a firmware update
 /data/ptz-patrol/install.sh --bootstrap
 systemctl restart ptz-patrol 2>/dev/null || true
 BOOT

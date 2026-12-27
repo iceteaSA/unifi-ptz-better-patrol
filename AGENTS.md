@@ -76,8 +76,9 @@ discover.sh   -> api.sh
   small `jq`/`date` invocations.
 - `date -d "yesterday" || date -v-1d` (GNU/BSD fallback) and `LC_ALL=C date +%a` (locale-proof
   day names) exist on purpose in the schedule code.
-- `install.sh` writes `/data/on_boot.d/10-ptz-patrol.sh` so a firmware update (which wipes
-  `/etc` and apt packages) re-bootstraps via `install.sh --bootstrap`.
+- The systemd unit stayed installed in a measured firmware update. `install.sh` also
+  writes `/data/on_boot.d/10-ptz-patrol.sh`, which runs `install.sh --bootstrap`. This hook is
+  only for systems that run `/data/on_boot.d`. The measured recorders do not use it.
 - `ptz-patrol.service` unsets proxy environment settings to prevent proxy exposure of
   webhook and NVR traffic.
 
@@ -89,8 +90,10 @@ discover.sh   -> api.sh
 - Every request needs **all three** of: `TOKEN:` header (`.deviceToken` from the login body),
   `X-CSRF-Token:` header (from the login *response header*), and the cookie jar. `curl -k`
   everywhere — the NVR cert is self-signed; do not "fix" this.
-- Re-auth is time-based (`reauth_seconds`, default 3600) via `api_ensure_auth`; 401/403 also
-  triggers an immediate re-auth inside the retry wrappers.
+- Re-auth is time-based: `api_ensure_auth` logs in again after `reauth_seconds` (default 3600).
+  After a 401 or 403, the retry wrappers also try to log in again. But they send no login
+  if the last good login was less than 60 seconds ago (`_api_reauth`). For an endpoint that a login did not
+  correct, this time is 600 seconds. The login delay and the shared limit can also prevent it.
 - **`ptzPresetPositions` on the camera object is empty on many firmware versions.** Presets
   must come from `GET /cameras/{id}/ptz/preset`.
 - `POST /cameras/{id}/ptz/goto/{slot}` returns **200 *or* 204** — treat both as success; 404
@@ -168,10 +171,17 @@ Break these and the camera ends up in a wrong state that nothing corrects.
   EXIT fires again after `exit 0`.
 - **Dynamic auto-tracking must be disabled on shutdown** (PATCH `[]` for every id in
   `_DYN_TRACKING_IDS`), otherwise cameras are left tracking with no supervisor.
-- Concurrency model: one background subshell per camera, each with its **own** `api_init`,
-  cookie jar, temp files and auth token. `patrol_camera` is wrapped in a restart loop
-  (exit 2 = permanent, e.g. <2 presets, retry in 300s; anything else retries in 10s).
-  A rediscovery loop reaps dead PIDs and launches newly-appeared cameras.
+- Concurrency model: each camera has one background subshell with its **own** `api_init`,
+  cookie jar, header file and temp files. A camera process starts on a private copy of the
+  main session (`api_save_session`, `api_use_session`). It logs in at its start only if it
+  cannot use the copy. Each process then logs in again for its own
+  session, each hour by default (`reauth_seconds`).
+- All processes on the recorder use the shared limit in `/run/ptz-patrol/`: a maximum of
+  4 login requests in 60 seconds. If the files of the limit are not usable, only the login
+  delay of each process applies.
+- A restart loop runs `patrol_camera`. Exit 2 is permanent, for example fewer than 2 presets,
+  and the loop tries again after 300s. After all other exits, it tries again after 10s.
+  A rediscovery loop removes dead PIDs and starts processes for new cameras.
 
 ## Config
 
@@ -210,6 +220,9 @@ logs. `config.json.example` is the schema and gets copied to `config.json` on in
   `api_get`/`api_post`/`api_patch` set the `_LAST_HTTP_CODE` / `_LAST_BODY` globals.
   `api_post_status` starts a background request and sets `_LAST_STATUS_PID`, without
   waiting for the request.
+- In `api_get_with_retry` and `api_post_with_retry`, stdout has only the result, because
+  callers capture it. Send their log lines to stderr (`>&2`). Do the same for the functions
+  that they call and that can log.
 
 ## Contribution workflow
 
