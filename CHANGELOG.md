@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.11.0](https://github.com/iceteaSA/unifi-ptz-better-patrol/compare/v1.10.3...v1.11.0) (2026-12-28)
+
+
+### Features
+
+* camera lease for an external tracker ([#58](https://github.com/iceteaSA/unifi-ptz-better-patrol/issues/58)) ([049bb2b](https://github.com/iceteaSA/unifi-ptz-better-patrol/commit/049bb2bd076c5b79e0834711b39bc621b21fb819))
+
 ## [1.10.3](https://github.com/iceteaSA/unifi-ptz-better-patrol/compare/v1.10.2...v1.10.3) (2026-12-27)
 
 
