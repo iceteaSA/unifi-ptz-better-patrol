@@ -65,9 +65,13 @@ _patrol_lease_changed() { lease_blocks_patrol "$cam_id"; }
 # valid now must stay visible to the gate, also if it ends before the first check.
 _patrol_lease_init() {
   _LEASE_SEEN=unknown
-  if lease_commit_end "$cam_id"; then
-    lease_ended_at=$_LEASE_ENDED_MS
-    lease_event_bound=$_LEASE_EVENT_BOUND
+  # Without the lock, the gate does this before the first write.
+  if lease_lock "$cam_id" 3 || ! _lease_eligible "$cam_id"; then
+    if lease_commit_end "$cam_id"; then
+      lease_ended_at=$_LEASE_ENDED_MS
+      lease_event_bound=$_LEASE_EVENT_BOUND
+    fi
+    lease_unlock
   fi
 }
 
@@ -75,29 +79,36 @@ _patrol_lease_init() {
 # Reads cam_id, cam_name and poll_interval_s from the caller. Sends nothing to the
 # camera. Changes _LEASE_SEEN, so the next write is permitted.
 _patrol_lease_wait() {
-  local logged="" lock_rc lock_warned=0
+  local logged="" problem warn_in=0 commit_rc lock_rc interval=${poll_interval_s:-5}
   lease_blocks_patrol "$cam_id" || return 1
   while true; do
+    problem="Cannot read the lease files"
     if ! lease_held "$cam_id"; then
       lock_rc=0
       lease_lock "$cam_id" 3 || lock_rc=$?
-      if (( lock_rc == 0 || lock_rc == 2 )) || ! _lease_eligible "$cam_id"; then
-        lock_rc=0
-        lease_commit_end "$cam_id" || lock_rc=$?
+      if (( lock_rc == 0 )) || ! _lease_eligible "$cam_id"; then
+        commit_rc=0
+        lease_commit_end "$cam_id" || commit_rc=$?
         lease_unlock
-        if (( lock_rc == 0 )); then break; fi
-      elif (( lock_warned == 0 )); then
-        lock_warned=1
-        log "$cam_name" "warn" "Cannot lock the camera in $LEASE_DIR — patrol stays paused"
+        if (( commit_rc == 0 )); then break; fi
+      else
+        problem="Cannot lock the camera"
       fi
     fi
-    if lease_held "$cam_id" && [[ "${_LEASE_SEQ:-0}" != "$logged" ]]; then
-      logged=${_LEASE_SEQ:-0}
-      log "$cam_name" "info" "lease ${_LEASE_SEQ:-(unreadable)} held by ${_LEASE_OWNER:-(unreadable)} — patrol paused"
+    if lease_held "$cam_id" && [[ -n "$_LEASE_SEQ" ]]; then
+      if [[ "$_LEASE_SEQ" != "$logged" ]]; then
+        logged=$_LEASE_SEQ
+        log "$cam_name" "info" "lease $_LEASE_SEQ held by $_LEASE_OWNER — patrol paused"
+      fi
+    elif (( warn_in <= 0 )); then
+      # This can continue until a person removes a damaged file.
+      warn_in=300
+      log "$cam_name" "warn" "$problem in $LEASE_DIR — patrol stays paused"
     fi
     # A camera process can wait before patrol_camera makes the status variables.
     [[ -z "${status_state+x}" ]] || _patrol_status_tick holding_activity
-    sleep "${poll_interval_s:-5}"
+    sleep "$interval"
+    warn_in=$(( warn_in - interval ))
     api_ensure_auth || true
   done
   log "$cam_name" "info" "lease $_LEASE_SEEN ended — patrol resumes"
@@ -113,7 +124,8 @@ _patrol_lease_gate() {
   _patrol_lease_wait || return 1
   # The tracker can have changed the move value.
   _MOVE_BASELINE=""; _MOVE_VALUE=""
-  lease_ended_at=$_LEASE_ENDED_MS; lease_event_bound=$_LEASE_EVENT_BOUND
+  lease_ended_at=$_LEASE_ENDED_MS
+  if (( _LEASE_EVENT_BOUND > ${lease_event_bound:-0} )); then lease_event_bound=$_LEASE_EVENT_BOUND; fi
   _LAST_LIVE_POSITION=""; goto_start=""
   expected_pan=-1; expected_tilt=-1; expected_zoom=-1
   last_commanded_slot=-1; step_goto_idx=-1
@@ -1129,15 +1141,14 @@ _patrol_poll_cues() {
   if (( ${lease_ended_at:-0} > 0 )); then
     if ! _lease_uptime; then
       lease_cutoff=$(( (now + 1) * 1000 ))
-    elif (( _LEASE_NOW_MS - lease_ended_at > 180000 )); then
-      lease_ended_at=0
     else
       _lease_wall_offset
       lease_cutoff=$(( lease_ended_at + _LEASE_OFFSET ))
     fi
-    # The wall clock can step back after the lease. The old events keep their times.
-    if (( lease_ended_at > 0 && ${lease_event_bound:-0} > lease_cutoff )); then lease_cutoff=$lease_event_bound; fi
   fi
+  # The wall clock can step back after the lease. The old events keep their times and can
+  # come into the 120-second query again at any time later, so this filter has no end.
+  if (( ${lease_event_bound:-0} > lease_cutoff )); then lease_cutoff=$lease_event_bound; fi
   # Current zone presence has priority over a recent event with another status.
   for (( priority=1; priority>=0; priority-- )); do
   for (( i=0; i<${#cue_slots[@]}; i++ )); do
@@ -1288,8 +1299,9 @@ _patrol_refresh_camera_name() {
   fi
 }
 
-# Read the move value one time in a hold without proof of a person. One attempt is
-# sufficient, because a person who continues to move the camera causes more reads.
+# Read the move value in a hold without proof of a person. One attempt is sufficient,
+# because each poll of the hold calls this. Protect can change the value some seconds
+# after the move.
 _patrol_refresh_move_proof() {
   local value
   api_get "/cameras/$cam_id"
@@ -1839,7 +1851,7 @@ patrol_camera() {
   local startup_settle_pending=1
   # Uptime in ms. Cues ignore the events that started before this time.
   local lease_ended_at=0
-  # The same end in wall time, from the largest clock offset in the lease.
+  # The latest wall time that an event of a lease can have. It never goes down.
   local lease_event_bound=0
   _patrol_lease_init
 
@@ -1933,6 +1945,12 @@ patrol_camera() {
     local hold_returned=0 hold_left=0
     if _patrol_manual_hold_active; then
       local hold_position
+      if [[ "$manual_reason" == drift ]]; then
+        _patrol_refresh_move_proof
+        # The proof does not make the hold longer. Only a new move does that.
+        if [[ "$manual_reason" == moved ]] && (( external_control_until > 0 )) &&
+            ! lease_manual_store "$cam_id" "$cam_name" "$manual_hold" moved "$external_control_until"; then continue; fi
+      fi
       if hold_position=$(api_get_ptz_position "$cam_id") && [[ "$hold_position" =~ ^([0-9]+)$'\t'([0-9]+)$'\t'([0-9]+)$ ]]; then
         local hold_live_pan=$(( 10#${BASH_REMATCH[1]} ))
         local hold_live_tilt=$(( 10#${BASH_REMATCH[2]} ))
@@ -1945,7 +1963,6 @@ patrol_camera() {
         fi
         if (( hold_home_streak < 2 )) && [[ -n "${hold_previous_position[0]:-}" ]] &&
             ! _patrol_hold_position_matches "$hold_live_pan" "$hold_live_tilt" "$hold_live_zoom" "${hold_previous_position[@]}"; then
-          if [[ "$manual_reason" == drift ]]; then _patrol_refresh_move_proof; fi
           if ! lease_manual_store "$cam_id" "$cam_name" "$manual_hold" "$manual_reason"; then continue; fi
           external_control_until=$_MANUAL_UNTIL
           hold_left=$manual_hold

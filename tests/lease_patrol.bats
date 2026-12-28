@@ -218,7 +218,7 @@ ENDED='lease 1 ended — patrol resumes'
   [ "$(api_post "/cameras/$CAM/ptz/goto/1")" = 200 ]
 }
 
-@test "a lock of a stopped process prevents a write, and an unusable directory does not" {
+@test "a lock of a stopped process and an unusable directory prevent a write" {
   mkdir -p "$LEASE_DIR"
   flock() { return 1; }
   run api_post "/cameras/$CAM/ptz/goto/1"
@@ -226,7 +226,11 @@ ENDED='lease 1 ended — patrol resumes'
   [ -z "$(writes)" ]
   unset -f flock
   LEASE_DIR="$UPTIME_FILE/lease"
-  [ "$(api_post "/cameras/$CAM/ptz/goto/1")" = 200 ]
+  run api_post "/cameras/$CAM/ptz/goto/1"
+  assert_contains "$output" 'write not sent'
+  [ -z "$(writes)" ]
+  # lease.sh does not accept this id, so there can be no lease.
+  [ "$(api_post '/cameras/cam1/ptz/goto/1')" = 200 ]
 }
 
 @test "events from before the lease end give no cue, and a newer event gives one" {
@@ -270,11 +274,12 @@ ENDED='lease 1 ended — patrol resumes'
   set_up 1011
   _patrol_lease_init
   [ "$lease_ended_at" -eq 1009000 ]
-  # Later leases must not use the end of this one.
+  # The end stays, but it does not reject a later event.
   set_up 1300
   event_at 1295
+  cue_pending=-1
   _patrol_poll_cues
-  [ "$lease_ended_at" -eq 0 ]
+  [ "$cue_pending" -eq 0 ]
 }
 
 @test "a lease in a cue hold drops the cue and continues with the path" {

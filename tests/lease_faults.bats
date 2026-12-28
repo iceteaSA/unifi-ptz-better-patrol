@@ -100,6 +100,73 @@ state_poll() { api_get_camera_state "$CAM"; is_tracking "$CAM" 15 0 0 "$_CACHED_
   [ "$(grep -c "$ENDED" "$BATS_TEST_TMPDIR/log")" -eq 1 ]
 }
 
+@test "a lease record that is empty, damaged or not readable pauses patrol until it goes away" {
+  local kind
+  for kind in empty damaged directory; do
+    lease_setup; rm -rf "$LEASE_DIR"
+    gate_state
+    _patrol_lease_init
+    lease_ssh "acquire $CAM 10 tracker" > /dev/null
+    rm "$LEASE_DIR/$CAM"
+    case "$kind" in
+      empty) : > "$LEASE_DIR/$CAM" ;;
+      damaged) printf 'seq=1 expires=\n' > "$LEASE_DIR/$CAM" ;;
+      directory) mkdir "$LEASE_DIR/$CAM" ;;
+    esac
+    [ "$(api_post "/cameras/$CAM/ptz/goto/1")" = leased ]
+    # The main process knows no lease number.
+    [ "$(_LEASE_SEEN=""; api_post "/cameras/$CAM/ptz/goto/1")" = leased ]
+    [ -z "$(writes)" ]
+    # No request can replace the record.
+    local request
+    for request in "acquire $CAM 5 other" "renew $CAM 1 5" "release $CAM 1" "status $CAM"; do
+      run lease_ssh "$request"
+      [ "$status" -eq 2 ]; [ "$output" = 'error state' ]
+    done
+    at() { if (( $1 == 1400 )); then rm -rf "${LEASE_DIR:?}/$CAM"; fi; }
+    LEASE_LIMIT=2000
+    _patrol_lease_gate > "$BATS_TEST_TMPDIR/log"
+    lease_up; (( LEASE_UP >= 1400 && LEASE_UP <= 1405 ))
+    # One warning at the start and one after 300 seconds.
+    [ "$(grep -c 'warn: Cannot read the lease files' "$BATS_TEST_TMPDIR/log")" -eq 2 ]
+    [ "$(grep -c "$ENDED" "$BATS_TEST_TMPDIR/log")" -eq 1 ]
+    [ "$(api_post "/cameras/$CAM/ptz/goto/1")" = 200 ]
+  done
+}
+
+@test "a missing lease record is no lease" {
+  gate_state
+  _patrol_lease_init
+  mkdir -p "$LEASE_DIR"
+  [ "$(api_post "/cameras/$CAM/ptz/goto/1")" = 200 ]
+  run lease_ssh "status $CAM"
+  [ "$output" = free ]
+}
+
+@test "an error for the directory or the lock file in patrol refuses the write" {
+  gate_state
+  _LEASE_SEEN=0
+  local definition; definition=$(declare -f _lease_make_dir)
+  _lease_make_dir() { return 1; }
+  run api_post "/cameras/$CAM/ptz/goto/1"
+  [ "$status" -eq 1 ]
+  assert_contains "$output" 'write not sent'
+  [ -z "$(writes)" ]
+  # At the same time, the tracker can make the directory and get a lease.
+  run lease_ssh "acquire $CAM 5 tracker"
+  [ "$output" = 'ok 1 5000' ]
+  eval "$definition"
+  rm -rf "$LEASE_DIR"
+  mkdir -p "$LEASE_DIR/$CAM.lock"
+  run api_post "/cameras/$CAM/ptz/goto/1"
+  [ "$status" -eq 1 ]
+  assert_contains "$output" 'write not sent'
+  [ -z "$(writes)" ]
+  _lease_make_dir() { return 1; }
+  rm -rf "$LEASE_DIR"
+  [ "$(api_post '/cameras/cam1/ptz/goto/1')" = 200 ]
+}
+
 # --- Reconciliation ---
 
 @test "a new lease during the end of the last one stays unknown until its own end" {
@@ -192,6 +259,64 @@ state_poll() { api_get_camera_state "$CAM"; is_tracking "$CAM" 15 0 0 "$_CACHED_
   event_at 1008
   ! _patrol_poll_cues > /dev/null || false
   event_at 1011
+  _patrol_poll_cues
+}
+
+@test "a later lease and a new patrol process keep the bound for old events" {
+  gate_state
+  _patrol_lease_init
+  lease_ssh "acquire $CAM 15 tracker"
+  set_up 1008; event_at 1008
+  set_up 1009; lease_ssh "release $CAM 1"
+  printf '999980\n' > "$WALL_FILE"
+  # Patrol does not see the first end before the second lease starts.
+  set_up 1010; lease_ssh "acquire $CAM 5 next"
+  set_up 1015
+  _patrol_lease_gate > /dev/null
+  [ "$_LEASE_SEEN" = 2 ]
+  set_up 1030
+  ! _patrol_poll_cues > /dev/null || false
+  gate_state
+  _patrol_lease_init
+  ! _patrol_poll_cues > /dev/null || false
+  # A third lease and a new process must also keep it.
+  lease_ssh "acquire $CAM 1 next"; lease_ssh "release $CAM 3"
+  gate_state
+  _patrol_lease_init
+  [ "$_LEASE_SEEN" = 3 ]
+  ! _patrol_poll_cues > /dev/null || false
+  set_up 1040; event_at 1038
+  _patrol_poll_cues
+}
+
+@test "a clock step after the end of a lease is in the bound of the next patrol process" {
+  gate_state
+  lease_ssh "acquire $CAM 5 tracker"
+  # The clock steps forward in the lease, and back after patrol saw the end.
+  set_up 1003; printf '1000060\n' > "$WALL_FILE"; event_at 1003
+  set_up 1006
+  _patrol_lease_init
+  printf '1000000\n' > "$WALL_FILE"
+  set_up 1070
+  gate_state
+  _patrol_lease_init
+  ! _patrol_poll_cues > /dev/null || false
+}
+
+@test "an old event stays old when a step back brings it into the query again" {
+  gate_state
+  _patrol_lease_init
+  lease_ssh "acquire $CAM 15 tracker"
+  set_up 1008; event_at 1008
+  set_up 1009; lease_ssh "release $CAM 1"
+  _patrol_lease_gate > /dev/null
+  set_up 1250
+  ! _patrol_poll_cues > /dev/null || false
+  printf '999760\n' > "$WALL_FILE"
+  set_up 1260
+  ! _patrol_poll_cues > "$BATS_TEST_TMPDIR/log" || false
+  assert_contains "$(< "$BATS_TEST_TMPDIR/log")" 'reason=before-lease-end'
+  event_at 1255
   _patrol_poll_cues
 }
 
@@ -288,7 +413,7 @@ state_poll() { api_get_camera_state "$CAM"; is_tracking "$CAM" 15 0 0 "$_CACHED_
   assert_contains "$(< "$MANUAL_DIR/$CAM")" 'reason=moved'
 }
 
-@test "a move in a hold for drift without proof keeps the reason, and only a move causes a read" {
+@test "each poll of a hold for drift reads the proof, and a hold for moved does not" {
   local definition; definition=$(declare -f curl)
   eval "${definition/#curl/fake_curl}"
   curl() {
@@ -301,20 +426,42 @@ state_poll() { api_get_camera_state "$CAM"; is_tracking "$CAM" 15 0 0 "$_CACHED_
     case "$1" in
       1006) tracker_move 20000 ;;
       1022) tracker_move 24000 ;;
-      1032) move_value 1700000010000; tracker_move 28000 ;;
-      1042) tracker_move 20000 ;;
       1030) cp "$MANUAL_DIR/$CAM" "$BATS_TEST_TMPDIR/second" ;;
+      1032) move_value 1700000010000 ;;
+      1045) tracker_move 20000 ;;
     esac
   }
-  LEASE_LIMIT=1055
+  LEASE_LIMIT=1060
   run lease_patrol
   assert_contains "$(< "$BATS_TEST_TMPDIR/second")" 'reason=drift'
   assert_contains "$(< "$MANUAL_DIR/$CAM")" 'reason=moved'
-  # One read for each of the two moves without proof, and none after the proof.
   local start; start=$(sed -n 's/^\([0-9]*\) .*External control detected.*/\1/p' <<< "$output")
-  local at rest count=0
-  while read -r at rest; do if (( at > start )); then count=$(( count + 1 )); fi; done < "$BATS_TEST_TMPDIR/reads"
-  [ "$count" -eq 2 ]
+  local at rest count=0 last=0
+  while read -r at rest; do if (( at > start )); then count=$(( count + 1 )); last=$at; fi; done < "$BATS_TEST_TMPDIR/reads"
+  # The last read is the first one that shows the proof.
+  (( last >= 1032 && last <= 1036 ))
+  [ "$count" -eq "$(( (last - start) / 5 ))" ]
+}
+
+@test "a proof that comes after the move stops the tracker and keeps the end of the hold" {
+  move_value 1700000000000
+  at() {
+    case "$1" in
+      1006) tracker_move 20000 ;;
+      1016) cp "$MANUAL_DIR/$CAM" "$BATS_TEST_TMPDIR/first" ;;
+      1022) move_value 1700000010000 ;;
+      1030) cp "$MANUAL_DIR/$CAM" "$BATS_TEST_TMPDIR/second"
+        lease_ssh "acquire $CAM 5 tracker" > "$BATS_TEST_TMPDIR/answer" || true ;;
+    esac
+  }
+  LEASE_LIMIT=1035
+  run lease_patrol
+  assert_contains "$(< "$BATS_TEST_TMPDIR/answer")" 'refused manual '
+  local first second
+  first=$(< "$BATS_TEST_TMPDIR/first"); second=$(< "$BATS_TEST_TMPDIR/second")
+  [ "$first" = "${second/moved/drift}" ]
+  assert_contains "$second" 'reason=moved'
+  assert_not_contains "$output" 'extending hold'
 }
 
 # --- One clock for the manual hold ---

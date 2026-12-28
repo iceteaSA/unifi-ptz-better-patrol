@@ -22,14 +22,18 @@ _lease_refuse_manual() {
   _lease_answer 1 "refused manual $_LEASE_SECONDS"
 }
 
-# Keep the largest wall offset of this lease. Patrol then knows the latest time that an
-# event of the lease can have, also after a step of the wall clock.
+# Keep the largest wall offset of this lease, and the bound of the earlier leases.
+# Patrol then knows the latest time that an event of a lease can have, also after a step
+# of the wall clock.
+# Arguments: cam seq [bound]
 _lease_store_offset() {
-  local cam=$1 seq=$2 offset
+  local cam=$1 seq=$2 bound=${3:-0} offset
   _lease_wall_offset
   offset=$_LEASE_OFFSET
-  if _lease_read_offset "$cam" "$seq" && (( _LEASE_OFFSET > offset )); then offset=$_LEASE_OFFSET; fi
-  _lease_store "$LEASE_DIR/$cam.wall" "seq=$seq offset=$offset"
+  _lease_read_wall "$cam"
+  if [[ "$_WALL_SEQ" == "$seq" ]] && (( _WALL_OFFSET > offset )); then offset=$_WALL_OFFSET; fi
+  (( _WALL_BOUND <= bound )) || bound=$_WALL_BOUND
+  _lease_store "$LEASE_DIR/$cam.wall" "seq=$seq offset=$offset bound=$bound"
 }
 
 # Set _LEASE_RC to the state of the lease: 0 valid, 1 not valid. Without a readable
@@ -64,9 +68,11 @@ _lease_acquire() {
   # The number file can be behind, if a request stopped between its two writes.
   if [[ -n "$_LEASE_SEQ" ]] && (( _LEASE_SEQ > seq )); then seq=$_LEASE_SEQ; fi
   seq=$(( seq + 1 ))
+  # Patrol possibly did not see the end of the last lease, and this lease replaces it.
+  lease_read_end "$cam" || _lease_answer 2 'error state'
   _lease_uptime || _lease_answer 2 'error uptime'
   line="seq=$seq expires=$(( _LEASE_NOW_MS + ttl * 1000 )) owner=$owner"
-  _lease_store_offset "$cam" "$seq" || _lease_answer 2 'error state'
+  _lease_store_offset "$cam" "$seq" "$_LEASE_EVENT_BOUND" || _lease_answer 2 'error state'
   _lease_store "$LEASE_DIR/$cam" "$line" || _lease_answer 2 'error state'
   if ! _lease_store "$LEASE_DIR/$cam.seq" "$seq"; then
     rm -f "$LEASE_DIR/$cam" 2>/dev/null
