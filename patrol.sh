@@ -61,16 +61,13 @@ _patrol_record_good_move() {
 # It does not wait. The caller must go to the top of the main loop, for the gate.
 _patrol_lease_changed() { lease_blocks_patrol "$cam_id"; }
 
-# Remember the last lease of an earlier patrol process. A lease that is valid now
-# must stay visible to the gate, also if it ends before the first check.
+# Remember the last lease of an earlier patrol process. A lease that is or can be
+# valid now must stay visible to the gate, also if it ends before the first check.
 _patrol_lease_init() {
-  lease_read_last "$cam_id"
-  _LEASE_SEEN=${_LEASE_LAST_SEQ:-0}
-  if lease_active "$cam_id"; then
-    _LEASE_SEEN=$(( _LEASE_SEQ - 1 ))
-  else
-    lease_read_end "$cam_id"
+  _LEASE_SEEN=unknown
+  if lease_commit_end "$cam_id"; then
     lease_ended_at=$_LEASE_ENDED_MS
+    lease_event_bound=$_LEASE_EVENT_BOUND
   fi
 }
 
@@ -78,20 +75,31 @@ _patrol_lease_init() {
 # Reads cam_id, cam_name and poll_interval_s from the caller. Sends nothing to the
 # camera. Changes _LEASE_SEEN, so the next write is permitted.
 _patrol_lease_wait() {
-  local logged=""
+  local logged="" lock_rc lock_warned=0
   lease_blocks_patrol "$cam_id" || return 1
-  while lease_active "$cam_id"; do
-    if [[ "$_LEASE_SEQ" != "$logged" ]]; then
-      logged=$_LEASE_SEQ
-      log "$cam_name" "info" "lease $_LEASE_SEQ held by $_LEASE_OWNER — patrol paused"
+  while true; do
+    if ! lease_held "$cam_id"; then
+      lock_rc=0
+      lease_lock "$cam_id" 3 || lock_rc=$?
+      if (( lock_rc == 0 || lock_rc == 2 )) || ! _lease_eligible "$cam_id"; then
+        lock_rc=0
+        lease_commit_end "$cam_id" || lock_rc=$?
+        lease_unlock
+        if (( lock_rc == 0 )); then break; fi
+      elif (( lock_warned == 0 )); then
+        lock_warned=1
+        log "$cam_name" "warn" "Cannot lock the camera in $LEASE_DIR — patrol stays paused"
+      fi
+    fi
+    if lease_held "$cam_id" && [[ "${_LEASE_SEQ:-0}" != "$logged" ]]; then
+      logged=${_LEASE_SEQ:-0}
+      log "$cam_name" "info" "lease ${_LEASE_SEQ:-(unreadable)} held by ${_LEASE_OWNER:-(unreadable)} — patrol paused"
     fi
     # A camera process can wait before patrol_camera makes the status variables.
     [[ -z "${status_state+x}" ]] || _patrol_status_tick holding_activity
     sleep "${poll_interval_s:-5}"
     api_ensure_auth || true
   done
-  lease_read_end "$cam_id"
-  _LEASE_SEEN=${_LEASE_LAST_SEQ:-${logged:-0}}
   log "$cam_name" "info" "lease $_LEASE_SEEN ended — patrol resumes"
 }
 
@@ -99,12 +107,13 @@ _patrol_lease_wait() {
 # it. Returns 0 if there was a lease. The caller must then go to the top of the main
 # loop, so that the usual activity check comes before the next goto.
 # Writes these variables of patrol_camera through Bash dynamic scope: the target,
-# acquisition, cue, nadir, manual-hold and drift state, and lease_ended_at.
+# acquisition, cue, nadir, manual-hold and drift state, lease_ended_at and
+# lease_event_bound.
 _patrol_lease_gate() {
   _patrol_lease_wait || return 1
   # The tracker can have changed the move value.
-  _MOVE_BASELINE=""
-  lease_ended_at=$_LEASE_ENDED_MS
+  _MOVE_BASELINE=""; _MOVE_VALUE=""
+  lease_ended_at=$_LEASE_ENDED_MS; lease_event_bound=$_LEASE_EVENT_BOUND
   _LAST_LIVE_POSITION=""; goto_start=""
   expected_pan=-1; expected_tilt=-1; expected_zoom=-1
   last_commanded_slot=-1; step_goto_idx=-1
@@ -115,8 +124,13 @@ _patrol_lease_gate() {
   top_drift_attempts=0; top_drift_streak=0; top_previous_drift=0
   cue_pending=-1; cue_in_progress=0; cue_resume=0; cue_no_goto=0; cue_slot=-1
   nadir_event_cutoff=0
+  # The cooldown was for a cue that the lease replaced. The event bound rejects the
+  # events that cue_seen had.
+  local cue_entry
+  for cue_entry in "${!cue_until[@]}"; do cue_until[cue_entry]=0; done
+  cue_seen=()
   status_idle_state=patrolling; status_cue_camera=""
-  if (( external_control_until > 0 )); then lease_manual_clear "$cam_id"; fi
+  if (( external_control_until != 0 )); then lease_manual_clear "$cam_id"; fi
   external_control_until=0; hold_started_at=0; hold_extended=0
   hold_home_pan=-1; hold_home_tilt=-1; hold_home_zoom=-1; hold_home_streak=0
   hold_previous_position=()
@@ -332,6 +346,7 @@ _patrol_wait_for_camera_settle() {
   local pan_thresh=200 tilt_thresh=200 zoom_thresh=30
 
   while true; do
+    if _patrol_lease_changed; then return 1; fi
     local live_pan live_tilt live_zoom
     local had_previous=$previous_valid
     IFS=$'\t' read -r live_pan live_tilt live_zoom <<< "$(api_get_ptz_position "$cam_id")"
@@ -941,10 +956,12 @@ _patrol_parse_cues() {
   return 0
 }
 
-# These samples use caller scope and expire with the activity hold.
+# These samples use caller scope and expire with the activity hold. A lease stops the
+# samples, and the caller must then call the lease gate.
 _patrol_nadir_wait() {
   local fields pan tilt zoom round dp dt dz
   for (( round=0; round<5; round++ )); do
+    if _patrol_lease_changed; then return 1; fi
     if (( nadir_home_known == 0 )) && fields=$(api_get_ptz_home "$cam_id"); then
       IFS=$'\t' read -r nadir_home_pan nadir_home_tilt nadir_home_zoom <<< "$fields"
       if [[ "$nadir_home_pan" =~ ^[0-9]+$ && "$nadir_home_tilt" =~ ^[0-9]+$ && "$nadir_home_zoom" =~ ^[0-9]+$ ]]; then
@@ -952,6 +969,7 @@ _patrol_nadir_wait() {
       fi
     fi
     sleep 1
+    if _patrol_lease_changed; then return 1; fi
     api_get "/cameras/$cam_id/ptz/position" || continue
     [[ "$_LAST_HTTP_CODE" == 200 ]] || continue
     fields=$(jq -ers '
@@ -1110,14 +1128,15 @@ _patrol_poll_cues() {
   # would move the camera back to the side that the group left.
   if (( ${lease_ended_at:-0} > 0 )); then
     if ! _lease_uptime; then
-      lease_cutoff=$(( now * 1000 ))
+      lease_cutoff=$(( (now + 1) * 1000 ))
     elif (( _LEASE_NOW_MS - lease_ended_at > 180000 )); then
       lease_ended_at=0
     else
-      # Calculate this at each poll, because the wall clock can step. The added
-      # second is the fraction that the wall time does not show.
-      lease_cutoff=$(( (now + 1) * 1000 - (_LEASE_NOW_MS - lease_ended_at) ))
+      _lease_wall_offset
+      lease_cutoff=$(( lease_ended_at + _LEASE_OFFSET ))
     fi
+    # The wall clock can step back after the lease. The old events keep their times.
+    if (( lease_ended_at > 0 && ${lease_event_bound:-0} > lease_cutoff )); then lease_cutoff=$lease_event_bound; fi
   fi
   # Current zone presence has priority over a recent event with another status.
   for (( priority=1; priority>=0; priority-- )); do
@@ -1269,14 +1288,47 @@ _patrol_refresh_camera_name() {
   fi
 }
 
+# Read the move value one time in a hold without proof of a person. One attempt is
+# sufficient, because a person who continues to move the camera causes more reads.
+_patrol_refresh_move_proof() {
+  local value
+  api_get "/cameras/$cam_id"
+  _MOVE_READ_AT=$_LAST_GET_AT
+  [[ "$_LAST_HTTP_CODE" == 200 ]] || return 0
+  value=$(jq -r '.ptz | if type == "object" then .recentMoveAutoTrackResumeAtTs else null end
+    | if type == "number" then floor else "-" end' <<< "$_LAST_BODY" 2>/dev/null) || return 0
+  _lease_note_move "$value"
+  if lease_person_moved; then manual_reason=moved; fi
+}
+
+# Returns 0 while the manual hold continues, and sets hold_left to its seconds. The
+# hold uses the uptime, as lease.sh does, so that the two end at the same time. A step
+# of the wall clock must not give the camera of a person to the tracker.
+_patrol_manual_hold_active() {
+  hold_left=0
+  (( external_control_until != 0 )) || return 1
+  if ! _lease_uptime; then
+    hold_left=$manual_hold
+    return 0
+  fi
+  if (( external_control_until < 0 )); then
+    # The uptime was not readable at the start of this hold.
+    lease_manual_store "$cam_id" "$cam_name" "$manual_hold" "$manual_reason" || return 1
+    external_control_until=$_MANUAL_UNTIL
+    hold_started_at=$(( _LEASE_NOW_MS / 1000 ))
+  fi
+  hold_left=$(( external_control_until - _LEASE_NOW_MS / 1000 ))
+  (( _LEASE_NOW_MS < external_control_until * 1000 ))
+}
+
 # Use caller scope so all three detection paths initialize the same hold state.
 # Returns 1 without a hold if a lease came first.
 _patrol_start_manual_hold() {
   manual_reason=drift
   if lease_person_moved; then manual_reason=moved; fi
   lease_manual_store "$cam_id" "$cam_name" "$manual_hold" "$manual_reason" || return 1
-  hold_started_at=$(date +%s)
-  external_control_until=$(( hold_started_at + manual_hold ))
+  external_control_until=$_MANUAL_UNTIL
+  hold_started_at=$(( _LEASE_NOW_MS / 1000 ))
   _LAST_LIVE_POSITION=""
   hold_home_pan=${_LAST_HOME_PAN:--1}; hold_home_tilt=${_LAST_HOME_TILT:--1}; hold_home_zoom=${_LAST_HOME_ZOOM:--1}
   hold_home_streak=0
@@ -1787,6 +1839,8 @@ patrol_camera() {
   local startup_settle_pending=1
   # Uptime in ms. Cues ignore the events that started before this time.
   local lease_ended_at=0
+  # The same end in wall time, from the largest clock offset in the lease.
+  local lease_event_bound=0
   _patrol_lease_init
 
   # Enable auto-tracking once at patrol start (stays on permanently).
@@ -1876,8 +1930,8 @@ patrol_camera() {
     fi
 
     # --- Check for external control (manual PTZ use) ---
-    local hold_returned=0
-    if (( now < external_control_until )); then
+    local hold_returned=0 hold_left=0
+    if _patrol_manual_hold_active; then
       local hold_position
       if hold_position=$(api_get_ptz_position "$cam_id") && [[ "$hold_position" =~ ^([0-9]+)$'\t'([0-9]+)$'\t'([0-9]+)$ ]]; then
         local hold_live_pan=$(( 10#${BASH_REMATCH[1]} ))
@@ -1891,8 +1945,10 @@ patrol_camera() {
         fi
         if (( hold_home_streak < 2 )) && [[ -n "${hold_previous_position[0]:-}" ]] &&
             ! _patrol_hold_position_matches "$hold_live_pan" "$hold_live_tilt" "$hold_live_zoom" "${hold_previous_position[@]}"; then
+          if [[ "$manual_reason" == drift ]]; then _patrol_refresh_move_proof; fi
           if ! lease_manual_store "$cam_id" "$cam_name" "$manual_hold" "$manual_reason"; then continue; fi
-          external_control_until=$(( now + manual_hold ))
+          external_control_until=$_MANUAL_UNTIL
+          hold_left=$manual_hold
           if (( hold_extended == 0 )); then
             log "$cam_name" "info" "Manual control continues — extending hold"
             hold_extended=1
@@ -1906,14 +1962,13 @@ patrol_camera() {
         hold_returned=1
         log "$cam_name" "info" "Camera returned to its HomeView — ending manual hold"
       else
-        local remaining=$(( external_control_until - now ))
-        log "$cam_name" "debug" "Manual control hold — ${remaining}s remaining"
+        log "$cam_name" "debug" "Manual control hold — ${hold_left}s remaining"
         _patrol_status_tick holding_manual "$now"
         sleep 5
         continue
       fi
     fi
-    if (( external_control_until > 0 )); then
+    if (( external_control_until != 0 )); then
       # Either hold exit must clear stale targets before drift checks resume.
       expected_pan=-1; expected_tilt=-1; expected_zoom=-1
       acquisition_state="acquiring"
@@ -1929,7 +1984,7 @@ patrol_camera() {
       hold_previous_position=()
       hold_extended=0
       if (( hold_returned == 0 )); then
-        log "$cam_name" "info" "Manual control hold expired after $(( now - hold_started_at ))s — resuming patrol"
+        log "$cam_name" "info" "Manual control hold expired after $(( _LEASE_NOW_MS / 1000 - hold_started_at ))s — resuming patrol"
       fi
       hold_started_at=0
     fi
@@ -2130,7 +2185,7 @@ patrol_camera() {
         unknown) unknown_seconds=$(( unknown_seconds + 5 )) ;;
       esac
       if (( nadir_enabled && hold_had_tracking )); then
-        _patrol_nadir_wait
+        _patrol_nadir_wait || true
       else
         sleep 5
       fi
@@ -2245,6 +2300,7 @@ patrol_camera() {
     # --- Move to next preset ---
     if (( startup_settle_pending == 1 )); then
       _patrol_wait_for_camera_settle "$cam_id" "$cam_name" 30 || true
+      if _patrol_lease_changed; then continue; fi
       startup_settle_pending=0
     fi
     # A cue for the current slot sends no goto, so no write finds the lease.

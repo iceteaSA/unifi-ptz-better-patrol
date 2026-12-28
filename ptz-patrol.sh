@@ -37,7 +37,7 @@ shutdown() {
     if [[ ${#_DYN_TRACKING_IDS[@]} -gt 0 ]]; then
       log "main" "info" "Disabling dynamic auto-tracking..."
       for cam_id in "${_DYN_TRACKING_IDS[@]}"; do
-        write_code=$(api_patch "/cameras/$cam_id" '{"smartDetectSettings":{"autoTrackingObjectTypes":[]}}' 2>/dev/null) || true
+        write_code=$(api_patch "/cameras/$cam_id" '{"smartDetectSettings":{"autoTrackingObjectTypes":[]}}') || true
         [[ "$write_code" != leased ]] || log "main" "warn" "${_CAMERA_NAMES[$cam_id]}: a lease is valid — auto-tracking stays on"
       done
     fi
@@ -48,7 +48,7 @@ shutdown() {
     if [[ "$home_on_shutdown" == "true" ]]; then
       log "main" "info" "Sending cameras to home position..."
       for cam_id in "${_CAMERA_IDS[@]}"; do
-        write_code=$(api_post "/cameras/$cam_id/ptz/goto/-1" 2>/dev/null) || true
+        write_code=$(api_post "/cameras/$cam_id/ptz/goto/-1") || true
         [[ "$write_code" != leased ]] || log "main" "warn" "${_CAMERA_NAMES[$cam_id]}: a lease is valid — not sent to the home position"
       done
     fi

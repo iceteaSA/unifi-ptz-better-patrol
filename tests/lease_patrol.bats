@@ -258,7 +258,7 @@ ENDED='lease 1 ended — patrol resumes'
   [ "$lease_ended_at" -eq 1005000 ]
   event_at 1004
   ! _patrol_poll_cues || false
-  printf '500000\n' > "$WALL_FILE"
+  printf '1500000\n' > "$WALL_FILE"
   event_at 1004
   ! _patrol_poll_cues || false
   event_at 1006
@@ -481,7 +481,7 @@ ENDED='lease 1 ended — patrol resumes'
   lease_setup
   _api_camera_write() { shift; "$@"; }
   lease_blocks_patrol() { return 1; }
-  lease_manual_store() { return 0; }
+  lease_manual_store() { _lease_uptime; _MANUAL_UNTIL=$(( _LEASE_NOW_MS / 1000 + $3 )); }
   _patrol_lease_gate() { return 1; }
   _patrol_lease_init() { :; }
   run lease_patrol

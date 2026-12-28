@@ -8,7 +8,9 @@ source "$BATS_TEST_DIRNAME/../patrol.sh"
 
 CAM=0123456789abcdef01234567
 export UPTIME_FILE="$BATS_TEST_TMPDIR/uptime"
-WALL_FILE="$BATS_TEST_TMPDIR/wall-offset"
+export WALL_FILE="$BATS_TEST_TMPDIR/wall-offset"
+# The uptime of the scenario. UPTIME_FILE is different only while it is broken.
+export CLOCK_FILE="$BATS_TEST_TMPDIR/clock"
 TRACE="$BATS_TEST_TMPDIR/trace"
 POSITION="$BATS_TEST_TMPDIR/position"
 EVENTS="$BATS_TEST_TMPDIR/events"
@@ -17,7 +19,8 @@ LEASE_CONFIG='{"dwell_seconds":10,"ptz_settle_seconds":2,"manual_control_hold_se
 LEASE_LIMIT=1100
 
 lease_setup() {
-  builtin printf '1000.00 1.00\n' > "$UPTIME_FILE"
+  rm -f "$BATS_TEST_TMPDIR/broken"
+  set_up 1000
   builtin printf '1000000\n' > "$WALL_FILE"
   builtin printf '100\t100\t0\n' > "$POSITION"
   builtin printf '[]' > "$EVENTS"
@@ -28,11 +31,16 @@ lease_setup() {
   _LOG_LEVEL=3
 }
 
-lease_up() { local up; read -r up _ < "$UPTIME_FILE"; LEASE_UP=${up%%.*}; }
-set_up() { builtin printf '%s.00 1.00\n' "$1" > "$UPTIME_FILE"; }
+lease_up() { local up; read -r up _ < "$CLOCK_FILE"; LEASE_UP=${up%%.*}; }
+set_up() {
+  builtin printf '%s.00 1.00\n' "$1" > "$CLOCK_FILE"
+  if [[ -e "$BATS_TEST_TMPDIR/broken" ]]; then builtin printf 'unreadable\n' > "$UPTIME_FILE"; else command cp "$CLOCK_FILE" "$UPTIME_FILE"; fi
+}
+break_uptime() { : > "$BATS_TEST_TMPDIR/broken"; lease_up; set_up "$LEASE_UP"; }
+repair_uptime() { rm -f "$BATS_TEST_TMPDIR/broken"; lease_up; set_up "$LEASE_UP"; }
 
 # Run lease.sh as sshd does: the request is only in the environment.
-lease_ssh() { env SSH_ORIGINAL_COMMAND="$1" bash "$BATS_TEST_DIRNAME/../lease.sh"; }
+lease_ssh() { env SSH_ORIGINAL_COMMAND="$1" BASH_ENV="$BATS_TEST_DIRNAME/fixtures/lease-clock-env" bash "$BATS_TEST_DIRNAME/../lease.sh"; }
 lease_files() { (cd "$LEASE_DIR" 2>/dev/null && find . -type f ! -name '*.lock' -exec grep -H '' {} + | sort); }
 
 printf() {

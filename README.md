@@ -334,18 +334,19 @@ If the command has arguments, `lease.sh` ignores `SSH_ORIGINAL_COMMAND`. Each ca
 - `<cam>` is the camera id, 24 characters from `0-9a-f`. `<ttl_s>` is an integer from 1 to 15. `<owner>` has 1 to 32 characters from `A-Za-z0-9._-`.
 - The exit status is 0 for `ok`, `free`, `held` and `manual`. It is 1 for `refused` and `lost`, and 2 for `error`.
 - Patrol can have a request to the camera in progress. `acquire` and `renew` then wait for a maximum of 0.5 seconds, and `release` waits for a maximum of 3 seconds. After that, the answer is `error busy`. Give your program a time limit of 1 second or more for `acquire`. With a shorter limit, a lease can start that the program does not know.
+- If patrol cannot read the lease or the uptime of the recorder, it stays paused. If it cannot lock a camera with `flock`, it sends nothing to that camera and logs a warning.
 - The lease ends at its expiry time if the program does not renew it. A step of the wall clock does not change this time. A restart of patrol keeps the lease, and a restart of the recorder clears it. For this reason, the service must not remove `/run/ptz-patrol` when it stops, and the unit must not have `RuntimeDirectory=`.
 
 **During the lease**, patrol does not check the position and starts no hold. The status webhook reports `holding_activity`. If the service stops during a lease, it cannot turn off dynamic auto-tracking or send that camera home. It logs a warning for each.
 
-**After the lease**, patrol forgets the old target, the cue and the hold. It does the usual activity check first, and then goes to its current preset. It ignores cue events that started before the end of the lease. It can also ignore an event that started in the first second after it.
+**After the lease**, patrol forgets the old target, the cue and the hold. It does the usual activity check first, and then goes to its current preset. It ignores cue events that started before the end of the lease. It can also ignore an event that started in the first second after it. If the wall clock steps back, patrol can ignore new events for a maximum of 3 minutes after the lease. The cooldown of each cue starts again from zero.
 
 **Manual control** has priority over the lease if there is proof of a person. Patrol writes each manual hold to `/run/ptz-patrol/manual/<cam>` with a reason:
 
 - `reason=moved`: Protect changed `ptz.recentMoveAutoTrackResumeAtTs` of the camera, and patrol did not cause the change. The baseline is the first value that patrol reads 3 seconds or more after its last command and after the last lease. `acquire` and `renew` then answer `refused manual`.
 - `reason=drift`: The camera moved, but there is no such proof. A camera can also move with its own tracking, so a lease can start and then ends the hold.
 
-Patrol sets the reason when the hold starts. If a person starts to move the camera later in a hold for `drift`, the reason stays `drift`.
+Patrol sets the reason when the hold starts. If the camera moves again in a hold for `drift`, patrol reads the value one more time. If it shows a person, the reason changes to `moved`. The hold and its file end at the same time, also after a step of the wall clock.
 
 ```text
 lease 12 held by tracker — patrol paused

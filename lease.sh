@@ -22,9 +22,28 @@ _lease_refuse_manual() {
   _lease_answer 1 "refused manual $_LEASE_SECONDS"
 }
 
+# Keep the largest wall offset of this lease. Patrol then knows the latest time that an
+# event of the lease can have, also after a step of the wall clock.
+_lease_store_offset() {
+  local cam=$1 seq=$2 offset
+  _lease_wall_offset
+  offset=$_LEASE_OFFSET
+  if _lease_read_offset "$cam" "$seq" && (( _LEASE_OFFSET > offset )); then offset=$_LEASE_OFFSET; fi
+  _lease_store "$LEASE_DIR/$cam.wall" "seq=$seq offset=$offset"
+}
+
+# Set _LEASE_RC to the state of the lease: 0 valid, 1 not valid. Without a readable
+# record, no request can change the lease.
+_lease_check() {
+  _LEASE_RC=0
+  lease_active "$1" || _LEASE_RC=$?
+  (( _LEASE_RC != 2 )) || _lease_answer 2 'error state'
+}
+
 # Record the end before the lease goes away, because patrol reads without the lock.
 _lease_end() {
   local cam=$1 ended=$_LEASE_NOW_MS
+  _lease_store_offset "$cam" "$_LEASE_SEQ" || return 1
   (( _LEASE_EXPIRES >= ended )) || ended=$_LEASE_EXPIRES
   (( ended == 0 )) || _lease_store "$LEASE_DIR/$cam.end" "seq=$_LEASE_SEQ ended=$ended" || true
   rm -f "$LEASE_DIR/$cam" 2>/dev/null
@@ -32,11 +51,12 @@ _lease_end() {
 
 _lease_acquire() {
   local cam=$1 ttl=$2 owner=$3 seq line=""
-  lease_read_last "$cam"
+  lease_read_last "$cam" || _lease_answer 2 'error state'
   # A number that starts again could make an old lease valid.
   if [[ -z "$_LEASE_LAST_SEQ" && -e "$LEASE_DIR/$cam.seq" ]]; then _lease_answer 2 'error state'; fi
   if lease_manual_active "$cam"; then _lease_refuse_manual; fi
-  if lease_active "$cam"; then
+  _lease_check "$cam"
+  if (( _LEASE_RC == 0 )); then
     _lease_seconds "$_LEASE_LEFT_MS"
     _lease_answer 1 "refused held $_LEASE_SECONDS"
   fi
@@ -46,6 +66,7 @@ _lease_acquire() {
   seq=$(( seq + 1 ))
   _lease_uptime || _lease_answer 2 'error uptime'
   line="seq=$seq expires=$(( _LEASE_NOW_MS + ttl * 1000 )) owner=$owner"
+  _lease_store_offset "$cam" "$seq" || _lease_answer 2 'error state'
   _lease_store "$LEASE_DIR/$cam" "$line" || _lease_answer 2 'error state'
   if ! _lease_store "$LEASE_DIR/$cam.seq" "$seq"; then
     rm -f "$LEASE_DIR/$cam" 2>/dev/null
@@ -56,11 +77,13 @@ _lease_acquire() {
 
 _lease_renew() {
   local cam=$1 seq=$2 ttl=$3
-  if ! lease_active "$cam" || [[ "$_LEASE_SEQ" != "$seq" ]]; then _lease_answer 1 lost; fi
+  _lease_check "$cam"
+  if (( _LEASE_RC != 0 )) || [[ "$_LEASE_SEQ" != "$seq" ]]; then _lease_answer 1 lost; fi
   if lease_manual_active "$cam"; then
-    _lease_end "$cam"
+    _lease_end "$cam" || _lease_answer 2 'error state'
     _lease_refuse_manual
   fi
+  _lease_store_offset "$cam" "$seq" || _lease_answer 2 'error state'
   _lease_store "$LEASE_DIR/$cam" "seq=$seq expires=$(( _LEASE_NOW_MS + ttl * 1000 )) owner=$_LEASE_OWNER" ||
     _lease_answer 2 'error state'
   _lease_answer 0 "ok $seq $(( ttl * 1000 ))"
@@ -68,7 +91,7 @@ _lease_renew() {
 
 _lease_release() {
   local cam=$1 seq=$2
-  lease_active "$cam" || true
+  _lease_check "$cam"
   [[ "$_LEASE_SEQ" == "$seq" ]] || _lease_answer 1 lost
   _lease_end "$cam" || _lease_answer 2 'error state'
   _lease_answer 0 "ok $seq 0"
@@ -80,7 +103,8 @@ _lease_status() {
     _lease_seconds "$_MANUAL_LEFT_MS"
     _lease_answer 0 "manual $_LEASE_SECONDS"
   fi
-  if lease_active "$cam"; then _lease_answer 0 "held $_LEASE_SEQ $_LEASE_LEFT_MS $_LEASE_OWNER"; fi
+  _lease_check "$cam"
+  if (( _LEASE_RC == 0 )); then _lease_answer 0 "held $_LEASE_SEQ $_LEASE_LEFT_MS $_LEASE_OWNER"; fi
   _lease_answer 0 free
 }
 
@@ -96,30 +120,49 @@ _lease_lock_or_exit() {
   _lease_uptime || _lease_answer 2 'error uptime'
 }
 
-# Each pattern must match the full request, so that no other text gets through.
-_lease_main() {
+_LEASE_CAM='([0-9a-f]{24})' _LEASE_TTL='([1-9]|1[0-5])' _LEASE_NUMBER='([1-9][0-9]{0,14}|0)' _LEASE_NAME='([A-Za-z0-9._-]{1,32})'
+
+# Each argument is one word of the request. Check the number of words and each word.
+_lease_run() {
+  local request=$1 count=$#
+  shift
+  case "$request:$count" in
+    acquire:4)
+      if [[ "$1" =~ ^$_LEASE_CAM$ && "$2" =~ ^$_LEASE_TTL$ && "$3" =~ ^$_LEASE_NAME$ ]]; then
+        _lease_lock_or_exit "$1" 0.5
+        _lease_acquire "$@"
+      fi ;;
+    renew:4)
+      if [[ "$1" =~ ^$_LEASE_CAM$ && "$2" =~ ^$_LEASE_NUMBER$ && "$3" =~ ^$_LEASE_TTL$ ]]; then
+        _lease_lock_or_exit "$1" 0.5
+        _lease_renew "$@"
+      fi ;;
+    release:3)
+      if [[ "$1" =~ ^$_LEASE_CAM$ && "$2" =~ ^$_LEASE_NUMBER$ ]]; then
+        _lease_lock_or_exit "$1" 3
+        _lease_release "$@"
+      fi ;;
+    status:2)
+      if [[ "$1" =~ ^$_LEASE_CAM$ ]]; then
+        _lease_uptime || _lease_answer 2 'error uptime'
+        _lease_status "$1"
+      fi ;;
+  esac
+  _lease_answer 2 'error bad request'
+}
+
+# The SSH request is one string. A pattern must match all of it, so that no other text
+# gets through, and only then can the string become words.
+_lease_split() {
   local request=$1
-  local cam='([0-9a-f]{24})' ttl='([1-9]|1[0-5])' seq='([1-9][0-9]{0,14}|0)' owner='([A-Za-z0-9._-]{1,32})'
-  if [[ "$request" =~ ^acquire\ $cam\ $ttl\ $owner$ ]]; then
-    set -- "${BASH_REMATCH[@]:1}"
-    _lease_lock_or_exit "$1" 0.5
-    _lease_acquire "$@"
-  elif [[ "$request" =~ ^renew\ $cam\ $seq\ $ttl$ ]]; then
-    set -- "${BASH_REMATCH[@]:1}"
-    _lease_lock_or_exit "$1" 0.5
-    _lease_renew "$@"
-  elif [[ "$request" =~ ^release\ $cam\ $seq$ ]]; then
-    set -- "${BASH_REMATCH[@]:1}"
-    _lease_lock_or_exit "$1" 3
-    _lease_release "$@"
-  elif [[ "$request" =~ ^status\ $cam$ ]]; then
-    # Each function that uses a pattern replaces BASH_REMATCH.
-    set -- "${BASH_REMATCH[1]}"
-    _lease_uptime || _lease_answer 2 'error uptime'
-    _lease_status "$1"
+  if [[ "$request" =~ ^(acquire)\ $_LEASE_CAM\ $_LEASE_TTL\ $_LEASE_NAME$ ||
+        "$request" =~ ^(renew)\ $_LEASE_CAM\ $_LEASE_NUMBER\ $_LEASE_TTL$ ||
+        "$request" =~ ^(release)\ $_LEASE_CAM\ $_LEASE_NUMBER$ ||
+        "$request" =~ ^(status)\ $_LEASE_CAM$ ]]; then
+    _lease_run "${BASH_REMATCH[@]:1}"
   fi
   _lease_answer 2 'error bad request'
 }
 
-if (( $# > 0 )); then _lease_main "$*"; fi
-_lease_main "${SSH_ORIGINAL_COMMAND:-}"
+if (( $# > 0 )); then _lease_run "$@"; fi
+_lease_split "${SSH_ORIGINAL_COMMAND:-}"
