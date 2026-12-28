@@ -143,7 +143,7 @@ _patrol_lease_gate() {
   cue_seen=()
   status_idle_state=patrolling; status_cue_camera=""
   if (( external_control_until != 0 )); then lease_manual_clear "$cam_id"; fi
-  external_control_until=0; hold_started_at=0; hold_extended=0
+  external_control_until=0; hold_started_at=0; hold_extended=0; manual_pending=0
   hold_home_pan=-1; hold_home_tilt=-1; hold_home_zoom=-1; hold_home_streak=0
   hold_previous_position=()
   # The lease can have prevented the enable request.
@@ -1310,7 +1310,18 @@ _patrol_refresh_move_proof() {
   value=$(jq -r '.ptz | if type == "object" then .recentMoveAutoTrackResumeAtTs else null end
     | if type == "number" then floor else "-" end' <<< "$_LAST_BODY" 2>/dev/null) || return 0
   _lease_note_move "$value"
-  if lease_person_moved; then manual_reason=moved; fi
+  if lease_person_moved; then manual_reason=moved; manual_pending=1; fi
+}
+
+# Write the file of the manual hold, and use its end for the hold. manual_pending stays
+# 1 until the file has the current reason. Returns 1 only if a lease came first.
+# Argument: the end of the hold to keep, or nothing for a new end.
+_patrol_publish_manual_hold() {
+  local rc=0
+  lease_manual_store "$cam_id" "$cam_name" "$manual_hold" "$manual_reason" "${1:-}" || rc=$?
+  (( rc != 1 )) || return 1
+  manual_pending=$(( rc != 0 ))
+  external_control_until=$_MANUAL_UNTIL
 }
 
 # Returns 0 while the manual hold continues, and sets hold_left to its seconds. The
@@ -1325,8 +1336,7 @@ _patrol_manual_hold_active() {
   fi
   if (( external_control_until < 0 )); then
     # The uptime was not readable at the start of this hold.
-    lease_manual_store "$cam_id" "$cam_name" "$manual_hold" "$manual_reason" || return 1
-    external_control_until=$_MANUAL_UNTIL
+    _patrol_publish_manual_hold || return 1
     hold_started_at=$(( _LEASE_NOW_MS / 1000 ))
   fi
   hold_left=$(( external_control_until - _LEASE_NOW_MS / 1000 ))
@@ -1338,8 +1348,7 @@ _patrol_manual_hold_active() {
 _patrol_start_manual_hold() {
   manual_reason=drift
   if lease_person_moved; then manual_reason=moved; fi
-  lease_manual_store "$cam_id" "$cam_name" "$manual_hold" "$manual_reason" || return 1
-  external_control_until=$_MANUAL_UNTIL
+  _patrol_publish_manual_hold || return 1
   hold_started_at=$(( _LEASE_NOW_MS / 1000 ))
   _LAST_LIVE_POSITION=""
   hold_home_pan=${_LAST_HOME_PAN:--1}; hold_home_tilt=${_LAST_HOME_TILT:--1}; hold_home_zoom=${_LAST_HOME_ZOOM:--1}
@@ -1840,7 +1849,7 @@ patrol_camera() {
   local goto_retry_limit=2
   local own_event_since=0 own_event_poll_failed=0 own_event_capped=0
   local smart_flag_stale_since=0 smart_latch_check_at=0 smart_latch_poll_failed=0 smart_hold_poll_failed=0
-  local external_control_until=0 hold_started_at=0 hold_extended=0 manual_reason=drift
+  local external_control_until=0 hold_started_at=0 hold_extended=0 manual_reason=drift manual_pending=0
   local hold_home_pan=-1 hold_home_tilt=-1 hold_home_zoom=-1 hold_home_streak=0
   local -a hold_previous_position=()
   local schedule_paused=0
@@ -1945,11 +1954,11 @@ patrol_camera() {
     local hold_returned=0 hold_left=0
     if _patrol_manual_hold_active; then
       local hold_position
-      if [[ "$manual_reason" == drift ]]; then
-        _patrol_refresh_move_proof
-        # The proof does not make the hold longer. Only a new move does that.
-        if [[ "$manual_reason" == moved ]] && (( external_control_until > 0 )) &&
-            ! lease_manual_store "$cam_id" "$cam_name" "$manual_hold" moved "$external_control_until"; then continue; fi
+      if [[ "$manual_reason" == drift ]]; then _patrol_refresh_move_proof; fi
+      # A new proof or a write that failed does not make the hold longer. Only a new
+      # move does that.
+      if (( manual_pending && external_control_until > 0 )); then
+        if ! _patrol_publish_manual_hold "$external_control_until"; then continue; fi
       fi
       if hold_position=$(api_get_ptz_position "$cam_id") && [[ "$hold_position" =~ ^([0-9]+)$'\t'([0-9]+)$'\t'([0-9]+)$ ]]; then
         local hold_live_pan=$(( 10#${BASH_REMATCH[1]} ))
@@ -1963,8 +1972,7 @@ patrol_camera() {
         fi
         if (( hold_home_streak < 2 )) && [[ -n "${hold_previous_position[0]:-}" ]] &&
             ! _patrol_hold_position_matches "$hold_live_pan" "$hold_live_tilt" "$hold_live_zoom" "${hold_previous_position[@]}"; then
-          if ! lease_manual_store "$cam_id" "$cam_name" "$manual_hold" "$manual_reason"; then continue; fi
-          external_control_until=$_MANUAL_UNTIL
+          if ! _patrol_publish_manual_hold; then continue; fi
           hold_left=$manual_hold
           if (( hold_extended == 0 )); then
             log "$cam_name" "info" "Manual control continues — extending hold"
@@ -1991,6 +1999,7 @@ patrol_camera() {
       acquisition_state="acquiring"
       acquisition_streak=0
       external_control_until=0
+      manual_pending=0
       lease_manual_clear "$cam_id"
       cue_no_goto=0
       top_drift_attempts=0

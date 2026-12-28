@@ -134,6 +134,40 @@ state_poll() { api_get_camera_state "$CAM"; is_tracking "$CAM" 15 0 0 "$_CACHED_
   done
 }
 
+@test "a lease record must be exactly one line of lease.sh with a possible expiry" {
+  local kind live='seq=2 expires=1010000 owner=tracker'
+  for kind in second-line-live extra-line no-newline two-newlines nul far-expiry crlf leading-space; do
+    lease_setup; rm -rf "$LEASE_DIR"; mkdir -p "$LEASE_DIR"
+    printf '1\n' > "$LEASE_DIR/$CAM.seq"
+    case "$kind" in
+      second-line-live) printf 'seq=1 expires=900000 owner=old\n%s\n' "$live" ;;
+      extra-line) printf 'seq=1 expires=900000 owner=old\nx\n' ;;
+      no-newline) printf 'seq=1 expires=900000 owner=old' ;;
+      two-newlines) printf 'seq=1 expires=900000 owner=old\n\n' ;;
+      nul) printf 'seq=1 expires=900000 owner=old\n\0%s\n' "$live" ;;
+      far-expiry) printf 'seq=1 expires=1015001 owner=old\n' ;;
+      crlf) printf 'seq=1 expires=900000 owner=old\r\n' ;;
+      leading-space) printf ' seq=1 expires=900000 owner=old\n' ;;
+    esac > "$LEASE_DIR/$CAM"
+    local before; before=$(od -c "$LEASE_DIR/$CAM")
+    # The known number of an earlier lease must not hide the damage.
+    for _LEASE_SEEN in "" 1; do
+      [ "$(api_post "/cameras/$CAM/ptz/goto/1")" = leased ] || { echo "write for $kind"; false; }
+    done
+    run lease_ssh "acquire $CAM 5 other"
+    [ "$status" -eq 2 ]; [ "$output" = 'error state' ]
+    [ "$(od -c "$LEASE_DIR/$CAM")" = "$before" ]
+  done
+  [ -z "$(writes)" ]
+  # The longest lease of lease.sh is correct, and it is not damaged after its end.
+  printf 'seq=1 expires=1015000 owner=old\n' > "$LEASE_DIR/$CAM"
+  run lease_ssh "status $CAM"
+  [ "$output" = 'held 1 15000 old' ]
+  set_up 1015
+  run lease_ssh "status $CAM"
+  [ "$output" = free ]
+}
+
 @test "a missing lease record is no lease" {
   gate_state
   _patrol_lease_init
@@ -462,6 +496,75 @@ state_poll() { api_get_camera_state "$CAM"; is_tracking "$CAM" 15 0 0 "$_CACHED_
   [ "$first" = "${second/moved/drift}" ]
   assert_contains "$second" 'reason=moved'
   assert_not_contains "$output" 'extending hold'
+}
+
+# While this directory is there, _lease_store cannot write the manual file.
+block_manual_file() { mkdir -p "$MANUAL_DIR/$CAM.tmp"; }
+allow_manual_file() { rmdir "$MANUAL_DIR/$CAM.tmp"; }
+
+@test "a proof that patrol cannot write comes into the file later, with the same end and no more reads" {
+  local definition; definition=$(declare -f curl)
+  eval "${definition/#curl/fake_curl}"
+  curl() {
+    lease_up
+    [[ "$*" != *"/cameras/$CAM" ]] || printf '%s STATE\n' "$LEASE_UP" >> "$BATS_TEST_TMPDIR/reads"
+    fake_curl "$@"
+  }
+  move_value 1700000000000
+  at() {
+    case "$1" in
+      1006) tracker_move 20000 ;;
+      1016) cp "$MANUAL_DIR/$CAM" "$BATS_TEST_TMPDIR/first" ;;
+      1021) block_manual_file; move_value 1700000010000 ;;
+      1030) cp "$MANUAL_DIR/$CAM" "$BATS_TEST_TMPDIR/blocked" ;;
+      1031) allow_manual_file ;;
+      1037) lease_ssh "acquire $CAM 5 tracker" > "$BATS_TEST_TMPDIR/answer" || true ;;
+    esac
+  }
+  LEASE_LIMIT=1050
+  run lease_patrol
+  local first; first=$(< "$BATS_TEST_TMPDIR/first")
+  [ "$(< "$BATS_TEST_TMPDIR/blocked")" = "$first" ]
+  assert_contains "$first" 'reason=drift'
+  assert_contains "$(< "$BATS_TEST_TMPDIR/answer")" 'refused manual '
+  [ "$(< "$MANUAL_DIR/$CAM")" = "${first/drift/moved}" ]
+  local at rest last=0
+  while read -r at rest; do last=$at; done < "$BATS_TEST_TMPDIR/reads"
+  (( last >= 1021 && last <= 1025 ))
+}
+
+@test "a hold that starts without its file writes it later with the same end" {
+  move_value 1700000000000
+  at() {
+    case "$1" in
+      1005) block_manual_file ;;
+      1006) move_value 1700000010000; tracker_move 20000 ;;
+      1021) allow_manual_file ;;
+      1028) cp "$MANUAL_DIR/$CAM" "$BATS_TEST_TMPDIR/file" ;;
+    esac
+  }
+  LEASE_LIMIT=1040
+  run lease_patrol
+  local start; start=$(sed -n 's/^\([0-9]*\) .*External control detected.*/\1/p' <<< "$output")
+  [ "$start" -lt 1021 ]
+  [ "$(< "$BATS_TEST_TMPDIR/file")" = "expires=$(( (start + 120) * 1000 )) reason=moved" ]
+  [ "$(count_lines "$output" 'Cannot write the manual hold')" -eq 1 ]
+}
+
+@test "the write of the manual file reports a lease and a failure with different results" {
+  gate_state
+  _patrol_lease_init
+  local rc=0
+  lease_manual_store "$CAM" Eye 120 drift || rc=$?
+  [ "$rc" -eq 0 ]
+  block_manual_file
+  lease_manual_store "$CAM" Eye 120 moved > /dev/null || rc=$?
+  [ "$rc" -eq 2 ]
+  assert_contains "$(< "$MANUAL_DIR/$CAM")" 'reason=drift'
+  lease_ssh "acquire $CAM 5 tracker"
+  rc=0
+  lease_manual_store "$CAM" Eye 120 moved || rc=$?
+  [ "$rc" -eq 1 ]
 }
 
 # --- One clock for the manual hold ---

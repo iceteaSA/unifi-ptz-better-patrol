@@ -458,14 +458,14 @@ ENDED='lease 1 ended — patrol resumes'
   [ "$(writes)" = "1000 POST $CAM/ptz/goto/-1"$'\n'"1060 POST $CAM/ptz/goto/-1" ]
 }
 
-@test "a lease file with an expiry that lease.sh cannot write does not stop patrol" {
+@test "a lease file with an expiry that lease.sh cannot write pauses patrol" {
   mkdir -p "$LEASE_DIR"
   printf 'seq=1 expires=9000000 owner=x\n' > "$LEASE_DIR/$CAM"
   printf '1\n' > "$LEASE_DIR/$CAM.seq"
   LEASE_LIMIT=1020
   run lease_patrol
-  assert_not_contains "$output" 'patrol paused'
-  [ -n "$(writes_between 1000 1001)" ]
+  assert_contains "$output" 'Cannot read the lease files'
+  [ -z "$(writes)" ]
 }
 
 @test "without lease files the log and the requests are the same as without the lease code" {

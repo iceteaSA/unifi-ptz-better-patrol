@@ -172,8 +172,8 @@ Break these and the camera ends up in a wrong state that nothing corrects.
 - `lease.sh` writes the lease before `.seq`, and `.end` before it removes the lease. Readers without the lock read `.seq` first. If you change this order, patrol can log the end of a lease that is still valid.
 - Do not add `RuntimeDirectory=` to the unit, and do not remove `/run/ptz-patrol` at a stop. The lease must stay after a patrol restart, or patrol and the tracker write at the same time.
 - Keep the lease times in uptime milliseconds. The cue cutoff is the later of two wall times: the end with the current clock offset, and `lease_event_bound` from `.wall`. The bound never goes down, also after a new lease or a restart. It has no end time, because a step back of the clock can bring an old event into the query again.
-- If patrol cannot know that a lease ended, it must pause (`lease_held`). Only a missing record is no lease. An empty or damaged record is not. Set `_LEASE_SEEN` only in `lease_commit_end`, with the lock. If the lock gives an error, send no write to a camera that can have a lease.
-- The manual hold and its marker end at the same uptime (`_MANUAL_UNTIL`). Do not use wall time for the hold.
+- If patrol cannot know that a lease ended, it must pause (`lease_held`). Only a missing record is no lease. A record that is not exactly one line of `lease.sh`, or has more than 15 seconds left, is damaged. Set `_LEASE_SEEN` only in `lease_commit_end`, with the lock. If the lock gives an error, send no write to a camera that can have a lease.
+- The manual hold and its marker end at the same uptime (`_MANUAL_UNTIL`). Write the marker only through `_patrol_publish_manual_hold`. After a failure, `manual_pending` makes each hold poll try again. Do not use wall time for the hold.
 - Start and extend a manual hold only through `lease_manual_store`. It checks the lease in the lock, so moves of the tracker start no hold. Keep the rule for `reason=moved` in `lease_person_moved`.
 - **`_patrol_home_dwell` mutates caller-scope variables via bash dynamic scoping**
   (`last_goto_ts`, `expected_pan/tilt/zoom`, `acquisition_state`, `acquisition_streak`, `goto_start`,

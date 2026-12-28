@@ -672,21 +672,27 @@ lease_read_last() {
 
 # Returns 0 if the lease of the camera is valid, and 1 if there is no record or the
 # lease expired. Returns 2 if this process cannot know that: the record is there but it
-# is empty, damaged or not readable, or the uptime is not readable. The other _LEASE_
-# values are also set for a lease that expired.
+# is not readable or not exactly one line of lease.sh, or the uptime is not readable.
+# The other _LEASE_ values are also set for a lease that expired. An empty _LEASE_SEQ
+# with the result 2 means a damaged record.
 lease_active() {
-  local line=""
+  local record="" form=$'^seq=([1-9][0-9]{0,14}) expires=([1-9][0-9]{0,14}) owner=([A-Za-z0-9._-]{1,32})\n$'
   _LEASE_SEQ=""; _LEASE_EXPIRES=0; _LEASE_OWNER=""; _LEASE_LEFT_MS=0
-  { read -r line < "$LEASE_DIR/$1"; } 2>/dev/null || true
-  if [[ ! "$line" =~ ^seq=([1-9][0-9]{0,14})\ expires=([1-9][0-9]{0,14})\ owner=([A-Za-z0-9._-]{1,32})$ ]]; then
-    [[ -z "$line" && ! -e "$LEASE_DIR/$1" && ! -L "$LEASE_DIR/$1" ]] || return 2
+  # Read the full file. The read is successful only if it finds a NUL byte.
+  if { IFS= read -r -d '' record < "$LEASE_DIR/$1"; } 2>/dev/null; then return 2; fi
+  if [[ ! "$record" =~ $form ]]; then
+    [[ -z "$record" && ! -e "$LEASE_DIR/$1" && ! -L "$LEASE_DIR/$1" ]] || return 2
     return 1
   fi
   _LEASE_SEQ=${BASH_REMATCH[1]}; _LEASE_EXPIRES=${BASH_REMATCH[2]}; _LEASE_OWNER=${BASH_REMATCH[3]}
   _lease_uptime || return 2
   _LEASE_LEFT_MS=$(( _LEASE_EXPIRES - _LEASE_NOW_MS ))
-  # A longer remainder is not from lease.sh. It could stop the patrol for days.
-  (( _LEASE_LEFT_MS > 0 && _LEASE_LEFT_MS <= LEASE_MAX_MS )) || return 1
+  # lease.sh does not write a longer lease, so this record is damaged.
+  if (( _LEASE_LEFT_MS > LEASE_MAX_MS )); then
+    _LEASE_SEQ=""
+    return 2
+  fi
+  (( _LEASE_LEFT_MS > 0 )) || return 1
 }
 
 # Returns 0 if patrol must wait: the lease is valid, or it can be valid. A lease that
@@ -802,7 +808,8 @@ lease_manual_active() {
 
 # Tell lease.sh that a manual hold starts or continues. Returns 1 if a lease came
 # first: the move was then possibly from the tracker, not from a person. The lock
-# makes sure that only one of the two starts.
+# makes sure that only one of the two starts. Returns 2 if it cannot write the file.
+# The hold then starts or continues, and the caller must try again with the same end.
 # Sets _MANUAL_UNTIL to the end of the hold in seconds of uptime. The file has the same
 # time. It is -1 if the uptime is not readable, and the caller must then try again.
 # Arguments: cam_id cam_name seconds reason (moved|drift) [until]
@@ -825,7 +832,7 @@ lease_manual_store() {
     _MANUAL_WARNED=1
     log "$2" "warn" "Cannot write the manual hold to $MANUAL_DIR — a lease can start during this hold"
   fi
-  return 0
+  (( rc == 0 )) || return 2
 }
 
 lease_manual_clear() { rm -f "$MANUAL_DIR/$1" 2>/dev/null || true; }
