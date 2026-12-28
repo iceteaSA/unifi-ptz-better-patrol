@@ -22,7 +22,7 @@ shutdown() {
   # Guard against re-entrancy (EXIT fires again after exit 0)
   (( _SHUTTING_DOWN )) && return
   _SHUTTING_DOWN=1
-  local pid cam_id exit_status=${1:-0}
+  local pid cam_id write_code exit_status=${1:-0}
 
   log "main" "info" "Shutdown requested — stopping all patrols"
   for pid in "${_CHILD_PIDS[@]}"; do
@@ -37,7 +37,8 @@ shutdown() {
     if [[ ${#_DYN_TRACKING_IDS[@]} -gt 0 ]]; then
       log "main" "info" "Disabling dynamic auto-tracking..."
       for cam_id in "${_DYN_TRACKING_IDS[@]}"; do
-        api_patch "/cameras/$cam_id" '{"smartDetectSettings":{"autoTrackingObjectTypes":[]}}' >/dev/null 2>&1 || true
+        write_code=$(api_patch "/cameras/$cam_id" '{"smartDetectSettings":{"autoTrackingObjectTypes":[]}}') || true
+        [[ "$write_code" != leased ]] || log "main" "warn" "${_CAMERA_NAMES[$cam_id]}: a lease is valid — auto-tracking stays on"
       done
     fi
 
@@ -47,7 +48,8 @@ shutdown() {
     if [[ "$home_on_shutdown" == "true" ]]; then
       log "main" "info" "Sending cameras to home position..."
       for cam_id in "${_CAMERA_IDS[@]}"; do
-        api_post "/cameras/$cam_id/ptz/goto/-1" >/dev/null 2>&1 || true
+        write_code=$(api_post "/cameras/$cam_id/ptz/goto/-1") || true
+        [[ "$write_code" != leased ]] || log "main" "warn" "${_CAMERA_NAMES[$cam_id]}: a lease is valid — not sent to the home position"
       done
     fi
   fi
@@ -157,6 +159,55 @@ done
 # Per-camera setup & launch (used by initial discovery and re-discovery)
 # ---------------------------------------------------------------------------
 
+# Disable the Protect settings that conflict with patrol.
+# Arguments: cam_id cam_name camera_json dynamic_tracking
+# Returns 3 if a lease prevented a request. Do the setup again after the lease.
+setup_camera() {
+  local cam_id=$1 cam_name=$2 cam_json=$3 dyn_tracking=$4
+
+  # Disable return-to-home if enabled (interferes with patrol positioning)
+  local return_home_ms; return_home_ms=$(echo "$cam_json" | jq -r '.return_home_ms // "null"')
+  if [[ "$return_home_ms" != "null" ]]; then
+    local setup_code
+    setup_code=$(api_patch "/cameras/$cam_id" '{"ptz":{"returnHomeAfterInactivityMs":null}}') || true
+    [[ "$setup_code" != leased ]] || return 3
+    if [[ "$setup_code" == "200" ]]; then
+      log "main" "info" "$cam_name: disabled auto return-to-home (was ${return_home_ms}ms)"
+    else
+      log "main" "warn" "$cam_name: failed to disable auto return-to-home (HTTP ${setup_code:-timeout})"
+    fi
+  fi
+
+  # Stop active built-in patrol if running (conflicts with our patrol)
+  local active_patrol; active_patrol=$(echo "$cam_json" | jq -r '.active_patrol_slot // "null"')
+  if [[ "$active_patrol" != "null" ]]; then
+    local setup_code
+    setup_code=$(api_post "/cameras/$cam_id/ptz/patrol/stop") || true
+    [[ "$setup_code" != leased ]] || return 3
+    if [[ "$setup_code" == "200" || "$setup_code" == "204" ]]; then
+      log "main" "info" "$cam_name: stopped built-in patrol (was slot $active_patrol)"
+    else
+      log "main" "warn" "$cam_name: failed to stop built-in patrol (HTTP ${setup_code:-timeout})"
+    fi
+  fi
+
+  # Disable auto-tracking on startup if dynamic tracking is configured
+  # (it will be re-enabled dynamically when smart detections occur)
+  if [[ "$dyn_tracking" == "true" ]]; then
+    local current_types; current_types=$(echo "$cam_json" | jq -c '.auto_tracking_types // []')
+    if [[ "$current_types" != "[]" ]]; then
+      local setup_code
+      setup_code=$(api_patch "/cameras/$cam_id" '{"smartDetectSettings":{"autoTrackingObjectTypes":[]}}') || true
+      [[ "$setup_code" != leased ]] || return 3
+      if [[ "$setup_code" == "200" ]]; then
+        log "main" "info" "$cam_name: disabled auto-tracking for dynamic mode (was $current_types)"
+      else
+        log "main" "warn" "$cam_name: failed to disable auto-tracking (HTTP ${setup_code:-timeout})"
+      fi
+    fi
+  fi
+}
+
 # Set up a single camera and launch its patrol subprocess.
 # Skips cameras that are already being patrolled or disabled in config.
 # Arguments: cameras_json index
@@ -192,48 +243,10 @@ launch_patrol_for_camera() {
   _CAMERA_IDS+=("$cam_id")
   _CAMERA_NAMES["$cam_id"]=$cam_name
 
-  # --- Auto-setup: disable conflicting Protect settings ---
-
-  # Disable return-to-home if enabled (interferes with patrol positioning)
-  local return_home_ms; return_home_ms=$(echo "$cam_json" | jq -r '.return_home_ms // "null"')
-  if [[ "$return_home_ms" != "null" ]]; then
-    local setup_code
-    setup_code=$(api_patch "/cameras/$cam_id" '{"ptz":{"returnHomeAfterInactivityMs":null}}') || true
-    if [[ "$setup_code" == "200" ]]; then
-      log "main" "info" "$cam_name: disabled auto return-to-home (was ${return_home_ms}ms)"
-    else
-      log "main" "warn" "$cam_name: failed to disable auto return-to-home (HTTP ${setup_code:-timeout})"
-    fi
-  fi
-
-  # Stop active built-in patrol if running (conflicts with our patrol)
-  local active_patrol; active_patrol=$(echo "$cam_json" | jq -r '.active_patrol_slot // "null"')
-  if [[ "$active_patrol" != "null" ]]; then
-    local setup_code
-    setup_code=$(api_post "/cameras/$cam_id/ptz/patrol/stop") || true
-    if [[ "$setup_code" == "200" || "$setup_code" == "204" ]]; then
-      log "main" "info" "$cam_name: stopped built-in patrol (was slot $active_patrol)"
-    else
-      log "main" "warn" "$cam_name: failed to stop built-in patrol (HTTP ${setup_code:-timeout})"
-    fi
-  fi
-
-  # Disable auto-tracking on startup if dynamic tracking is configured
-  # (it will be re-enabled dynamically when smart detections occur)
   local dyn_tracking; dyn_tracking=$(echo "$cam_config" | jq -r '.dynamic_auto_tracking // false')
-  if [[ "$dyn_tracking" == "true" ]]; then
-    _DYN_TRACKING_IDS+=("$cam_id")
-    local current_types; current_types=$(echo "$cam_json" | jq -c '.auto_tracking_types // []')
-    if [[ "$current_types" != "[]" ]]; then
-      local setup_code
-      setup_code=$(api_patch "/cameras/$cam_id" '{"smartDetectSettings":{"autoTrackingObjectTypes":[]}}') || true
-      if [[ "$setup_code" == "200" ]]; then
-        log "main" "info" "$cam_name: disabled auto-tracking for dynamic mode (was $current_types)"
-      else
-        log "main" "warn" "$cam_name: failed to disable auto-tracking (HTTP ${setup_code:-timeout})"
-      fi
-    fi
-  fi
+  if [[ "$dyn_tracking" == "true" ]]; then _DYN_TRACKING_IDS+=("$cam_id"); fi
+  local setup_rc=0
+  setup_camera "$cam_id" "$cam_name" "$cam_json" "$dyn_tracking" || setup_rc=$?
 
   # Protect limits the logins of a user, so a camera process does not log in at
   # its start. It gets a copy of the session that read the camera list.
@@ -246,6 +259,13 @@ launch_patrol_for_camera() {
     # Fresh init for this subprocess (own cookie jar and auth headers)
     api_init
     api_use_session || api_auth_until_ready
+
+    # The main process must not wait for the lease of one camera.
+    while (( setup_rc == 3 )); do
+      setup_rc=0
+      _patrol_lease_wait || true
+      setup_camera "$cam_id" "$cam_name" "$cam_json" "$dyn_tracking" || setup_rc=$?
+    done
 
     while true; do
       rc=0

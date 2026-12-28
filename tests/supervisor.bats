@@ -213,3 +213,55 @@ load supervisor_helper
   assert_contains "$output" 'Cam2: patrol launched'
   [ "$(grep 'skipped by discovery' <<< "$output" | sed 's/.*\[main\] //')" = "$two"$'\n'"$two"$'\n'"$three"$'\n'"$two" ]
 }
+
+@test "a start during a lease delays the camera setup until the lease ends" {
+  mkdir -p "$LEASE_DIR"
+  printf 'seq=7 expires=1010000 owner=tracker\n' > "$LEASE_DIR/cam1"
+  printf '7\n' > "$LEASE_DIR/cam1.seq"
+  run supervisor_probe '{}' SUP_PTZ='{"returnHomeAfterInactivityMs":60000}' SUP_TRACE_WRITES=1 SUP_CAMERAS=2 SUP_STOP_PATROLS=2 SUP_SLEEP_LIMIT=600
+  [ "$status" -eq 0 ]
+  assert_contains "$output" 'Cam: patrol launched'
+  assert_not_contains "$output" 'Cam: failed to disable auto return-to-home'
+  assert_contains "$output" '[Cam] lease 7 held by tracker — patrol paused'
+  assert_contains "$output" '[Cam] lease 7 ended — patrol resumes'
+  assert_contains "$output" 'Cam: disabled auto return-to-home (was 60000ms)'
+  local trace; trace=$(supervisor_trace)
+  # Camera 2 has no lease, so the main process does its setup before the lease ends.
+  assert_contains "${trace%%main-sleep*}" 'patch cam2 {"ptz":{"returnHomeAfterInactivityMs":null}}'
+  assert_not_contains "${trace%%main-sleep*}" 'patch cam1'
+  assert_contains "${trace#*main-sleep}" 'patch cam1 {"ptz":{"returnHomeAfterInactivityMs":null}}'
+}
+
+@test "a shutdown during a lease sends no write to that camera" {
+  mkdir -p "$LEASE_DIR"
+  printf 'seq=7 expires=1015000 owner=tracker\n' > "$LEASE_DIR/cam1"
+  printf '7\n' > "$LEASE_DIR/cam1.seq"
+  run supervisor_probe '{"rediscovery_interval_seconds":1,"defaults":{"dynamic_auto_tracking":true,"home_on_shutdown":true}}' SUP_TRACE_WRITES=1 SUP_CAMERAS=2 SUP_STOP_ON='main-sleep 1'
+  [ "$status" -eq 0 ]
+  assert_contains "$output" 'Cam: a lease is valid — auto-tracking stays on'
+  assert_contains "$output" 'Cam: a lease is valid — not sent to the home position'
+  assert_not_contains "$output" 'Cam2: a lease is valid'
+  assert_not_contains "$(supervisor_trace)" 'patch cam1'
+  assert_contains "$(supervisor_trace)" 'patch cam2 {"smartDetectSettings":{"autoTrackingObjectTypes":[]}}'
+  [ "$(grep -c 'goto -1' <<< "$(supervisor_trace)")" -eq 1 ]
+}
+
+@test "a stop and a start of the service keep the lease, and patrol stays paused" {
+  mkdir -p "$LEASE_DIR"
+  printf 'seq=7 expires=1015000 owner=tracker\n' > "$LEASE_DIR/cam1"
+  printf '7\n' > "$LEASE_DIR/cam1.seq"
+  local round
+  for round in 1 2; do
+    run supervisor_probe '{"rediscovery_interval_seconds":1}' SUP_STOP_ON='main-sleep 1 at 1003'
+    [ "$status" -eq 0 ]
+    assert_contains "$output" 'Shutdown complete'
+    assert_contains "$output" '[Cam] lease 7 held by tracker — patrol paused'
+    assert_not_contains "$output" 'patrol resumes'
+    assert_not_contains "$(supervisor_trace)" 'goto'
+    [ "$(< "$LEASE_DIR/cam1")" = 'seq=7 expires=1015000 owner=tracker' ]
+    [ "$(< "$LEASE_DIR/cam1.seq")" = 7 ]
+  done
+  # systemd removes a RuntimeDirectory at each stop, and the lease with it.
+  run grep -n 'RuntimeDirectory' "$BATS_TEST_DIRNAME/../ptz-patrol.service"
+  [ "$status" -eq 1 ]
+}

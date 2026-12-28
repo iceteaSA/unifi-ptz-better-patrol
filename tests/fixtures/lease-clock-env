@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# Loaded through BASH_ENV by the real lease.sh. Gives it the wall clock of the test.
+printf() {
+  if [[ "${1:-}" == -v && "${3:-}" == '%(%s)T' ]]; then
+    local up
+    read -r up _ < "$CLOCK_FILE"
+    builtin printf -v "$2" '%s' "$(( ${up%%.*} + $(< "$WALL_FILE") ))"
+  else
+    # shellcheck disable=SC2059 # Preserve the caller's format in this time stub.
+    builtin printf "$@"
+  fi
+}

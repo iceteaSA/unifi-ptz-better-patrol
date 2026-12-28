@@ -32,7 +32,7 @@ systemctl restart ptz-patrol.service       # required after ANY config.json edit
 
 ## Layout and the sourcing chain
 
-Four scripts, sourced (not imported). Beware: **`patrol.sh` and `ptz-patrol.sh` are
+Five scripts, sourced (not imported). Beware: **`patrol.sh` and `ptz-patrol.sh` are
 different files** and it is easy to edit the wrong one.
 
 | File | Role |
@@ -40,12 +40,14 @@ different files** and it is easy to edit the wrong one.
 | `ptz-patrol.sh` | **Sole entrypoint.** systemd `ExecStart`. Discovery, per-camera subshells, shutdown. |
 | `patrol.sh` | Sourced library: `patrol_camera` (the per-camera loop), external-control + schedule logic. |
 | `api.sh` | Sourced base library: auth, HTTP+retry, config, logging, `is_tracking`, PTZ queries. |
+| `lease.sh` | SSH command of an external tracker: one lease request for each call. The lease functions are in `api.sh`. |
 | `discover.sh` | Dual-mode: source `discover_ptz_cameras`, `get_camera_config`, `get_install_version`, `discover_camera_lines`, `discover_duplicate_names`, `discover_duplicate_name_groups` and `discover_id_suffix`, or run directly as a CLI dump. |
 
 ```
 ptz-patrol.sh -> api.sh, patrol.sh
 patrol.sh     -> api.sh, discover.sh
 discover.sh   -> api.sh
+lease.sh      -> api.sh
 ```
 
 - Every sourced file defends `SCRIPT_DIR="${SCRIPT_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"`.
@@ -56,7 +58,7 @@ discover.sh   -> api.sh
 - **`set -euo pipefail` belongs only in the executables** (`ptz-patrol.sh`, `discover.sh`'s
   direct-run branch, `install.sh`, `uninstall.sh`). Never add it to `api.sh` or `patrol.sh`;
   `set -e` inside a sourced library kills the caller on any non-zero probe.
-- `install.sh` deploys only `install.sh api.sh discover.sh patrol.sh ptz-patrol.sh VERSION` +
+- `install.sh` deploys only `install.sh api.sh lease.sh discover.sh patrol.sh ptz-patrol.sh VERSION` +
   `uninstall.sh` + the unit file. Adding a new device script means editing that loop and the
   file list in `.github/scripts/release-assets.sh`.
 - `/data/ptz-patrol/install-info` records the install ref, commit, and UTC install time.
@@ -118,6 +120,8 @@ discover.sh   -> api.sh
 - Build cue diagnostic snapshots only at debug level, in the existing event parser. Keep the empty-event path free of jq processes.
 - Check the PTZ's own smart events before a failed-goto retry at both call sites. Hold on open events or events that ended in the last 10 seconds, including face-only events. Apply `max_smart_wait` across retries in the same episode. On a request error, warn once and keep the retry path. Make no event request without a pending retry.
 
+- Protect changes `ptz.recentMoveAutoTrackResumeAtTs` when a person moves the camera, and also at some gotos of patrol.
+
 ## Behavioral invariants
 
 Break these and the camera ends up in a wrong state that nothing corrects.
@@ -162,6 +166,15 @@ Break these and the camera ends up in a wrong state that nothing corrects.
 - Choose the first containing sector, with endpoints and wrap through zero. Use the cue goto/acquisition/retry/status/resume path. Send gotos also for the last commanded slot.
 - Keep the internal cue out of event matching, skip logs, startup lists and queries. Without real cues, keep event polls off.
 - Accept crossing cues only from after the decision second. Clear the cutoff on hold end, pending-cue expiry or normal-cue acceptance. Clear sample/decision state at each activity hold.
+- **Send each PATCH and POST for a camera through `_api_camera_write`** (`api_post` and `api_patch` use it). It keeps the camera lock during the lease check and curl, and never during a sleep. It prints `leased` instead of an HTTP code. A caller must then go to the top of the main loop, with no log line and no retry.
+- Keep the lease functions in `api.sh`. An older installer does not install `lease.sh`, and patrol must start without it.
+- `_patrol_lease_gate` is the only function that ends a pause. It clears all state from before the lease. Call it after each sleep in a loop that polls. Use `_patrol_lease_changed` where the caller cannot wait. Add new hold, cue or target state to the gate.
+- `lease.sh` writes the lease before `.seq`, and `.end` before it removes the lease. Readers without the lock read `.seq` first. If you change this order, patrol can log the end of a lease that is still valid.
+- Do not add `RuntimeDirectory=` to the unit, and do not remove `/run/ptz-patrol` at a stop. The lease must stay after a patrol restart, or patrol and the tracker write at the same time.
+- Keep the lease times in uptime milliseconds. The cue cutoff is the later of two wall times: the end with the current clock offset, and `lease_event_bound` from `.wall`. The bound never goes down, also after a new lease or a restart. It has no end time, because a step back of the clock can bring an old event into the query again.
+- If patrol cannot know that a lease ended, it must pause (`lease_held`). Only a missing record is no lease. A record that is not exactly one line of `lease.sh`, or has more than 15 seconds left, is damaged. Set `_LEASE_SEEN` only in `lease_commit_end`, with the lock. If the lock gives an error, send no write to a camera that can have a lease.
+- The manual hold and its marker end at the same uptime (`_MANUAL_UNTIL`). Write the marker only through `_patrol_publish_manual_hold`. After a failure, `manual_pending` makes each hold poll try again. Do not use wall time for the hold.
+- Start and extend a manual hold only through `lease_manual_store`. It checks the lease in the lock, so moves of the tracker start no hold. Keep the rule for `reason=moved` in `lease_person_moved`.
 - **`_patrol_home_dwell` mutates caller-scope variables via bash dynamic scoping**
   (`last_goto_ts`, `expected_pan/tilt/zoom`, `acquisition_state`, `acquisition_streak`, `goto_start`,
   `tracking_enabled`, `external_control_until`, `cam_name`, `protect_name`).
@@ -214,6 +227,7 @@ logs. `config.json.example` is the schema and gets copied to `config.json` on in
 - All function-local variables use `local`. Split declaration from command substitution
   (`local val; val=$(cmd)`) so exit codes aren't swallowed.
 - Always double-quote expansions.
+- Do not use `$(< file)` for a file that can be missing. With `set -e`, Bash 5.2.37 (the recorder) exits, also in `{ ...; } ||`. Use `_api_read_file`.
 - Read config through `cfg` / `jq -r '... // default'`. For a boolean, use the form in Config.
 - Log with `log "<tag>" "<level>" "<message>"` (levels `error|warn|info|debug`, filtered by
   `_LOG_LEVEL`). Tag is the camera name, or `api`/`main`. Never `echo` directly.

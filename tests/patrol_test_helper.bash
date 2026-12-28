@@ -258,3 +258,10 @@ enabled_probe() {
   printf '\n__enabled_status=%s\n' "$rc"
   return "$rc"
 }
+
+# The manual hold uses the uptime. These tests move only the wall clock.
+_lease_uptime() {
+  local seconds
+  seconds=$(date +%s)
+  _LEASE_NOW_MS=$(( seconds * 1000 ))
+}
