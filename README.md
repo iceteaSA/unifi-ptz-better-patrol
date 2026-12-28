@@ -23,6 +23,7 @@ Tested with: **G5 PTZ**, **G6 PTZ**, and **AI PTZ Industrial** cameras only. Oth
 - **Per-Preset Dwell and Path Mode**: Set a dwell time for each preset, and patrol the presets in a loop or back and forth (`pingpong`)
 - **Fixed-Camera Cues**: A smart detection on a fixed camera sends an idle PTZ to a mapped preset. Cues can filter by object type and smart zone. When the PTZ loses a track, a cue can send it to where a fixed camera sees the subject now
 - **HomeView Handling**: When Protect sends the camera back to its HomeView, patrol does not treat the move as manual control
+- **Camera Lease**: An external tracker can take a PTZ for some seconds. Patrol pauses for that camera, and continues also if the tracker stops
 - **Home Assistant Status**: An optional webhook posts the patrol state of each camera and a periodic heartbeat
 - **Optional Patrol Schedule**: Restrict patrol to specific time windows and days of the week, with optional "go home" when paused
 - **Parallel Patrol Loops**: Each camera runs its own independent patrol process with isolated auth
@@ -306,6 +307,49 @@ Nadir hand-off: tilt_min=15800 sectors=0 (logging only)
 Tracking ended at pan 18362 tilt 10914 zoom 0 (last tracked pan 35000 tilt 16000 zoom 0 3s earlier)
 Nadir crossing: steepest pan 35000 tilt 16000 zoom 0 (3s ago) — no sector; using cues
 Nadir hand-off: steepest pan 35000 tilt 16000 zoom 0 (3s ago) → slot 3
+```
+
+### Camera Lease
+
+A program on a different host can take one PTZ camera for a short time, for example to follow an animal between two presets. While it has the lease, patrol sends nothing to that camera. There is no setting in `config.json`. Without a lease, patrol works as before.
+
+The program runs `/data/ptz-patrol/lease.sh` on the recorder through SSH, as root. The installer makes no SSH key and changes no SSH setting. Thus no other host can get a lease until you give it access. There are two methods:
+
+- The host already has a root key for the recorder. It sends the request as arguments: `ssh HOST /data/ptz-patrol/lease.sh acquire <cam> <ttl_s> <owner>`.
+- The host has a key only for the lease. Put a forced command in `authorized_keys` of root. The host then sends only the request, for example `ssh HOST "status <cam>"`.
+
+```text
+command="/data/ptz-patrol/lease.sh",no-pty,no-port-forwarding,no-agent-forwarding,no-X11-forwarding ssh-ed25519 AAAA... tracker
+```
+
+If the command has arguments, `lease.sh` ignores `SSH_ORIGINAL_COMMAND`. Each call runs one request and prints one line:
+
+| Request | Answer |
+|---|---|
+| `acquire <cam> <ttl_s> <owner>` | `ok <seq> <ms_left>`, `refused manual <s_left>`, `refused held <s_left>` or `error <text>` |
+| `renew <cam> <seq> <ttl_s>` | `ok <seq> <ms_left>`, `lost`, `refused manual <s_left>` or `error <text>` |
+| `release <cam> <seq>` | `ok <seq> 0`, `lost` or `error <text>` |
+| `status <cam>` | `free`, `held <seq> <ms_left> <owner>`, `manual <s_left>` or `error <text>` |
+
+- `<cam>` is the camera id, 24 characters from `0-9a-f`. `<ttl_s>` is an integer from 1 to 15. `<owner>` has 1 to 32 characters from `A-Za-z0-9._-`.
+- The exit status is 0 for `ok`, `free`, `held` and `manual`. It is 1 for `refused` and `lost`, and 2 for `error`.
+- Patrol can have a request to the camera in progress. `acquire` and `renew` then wait for a maximum of 0.5 seconds, and `release` waits for a maximum of 3 seconds. After that, the answer is `error busy`. Give your program a time limit of 1 second or more for `acquire`. With a shorter limit, a lease can start that the program does not know.
+- The lease ends at its expiry time if the program does not renew it. A step of the wall clock does not change this time. A restart of patrol keeps the lease, and a restart of the recorder clears it. For this reason, the service must not remove `/run/ptz-patrol` when it stops, and the unit must not have `RuntimeDirectory=`.
+
+**During the lease**, patrol does not check the position and starts no hold. The status webhook reports `holding_activity`. If the service stops during a lease, it cannot turn off dynamic auto-tracking or send that camera home. It logs a warning for each.
+
+**After the lease**, patrol forgets the old target, the cue and the hold. It does the usual activity check first, and then goes to its current preset. It ignores cue events that started before the end of the lease. It can also ignore an event that started in the first second after it.
+
+**Manual control** has priority over the lease if there is proof of a person. Patrol writes each manual hold to `/run/ptz-patrol/manual/<cam>` with a reason:
+
+- `reason=moved`: Protect changed `ptz.recentMoveAutoTrackResumeAtTs` of the camera, and patrol did not cause the change. The baseline is the first value that patrol reads 3 seconds or more after its last command and after the last lease. `acquire` and `renew` then answer `refused manual`.
+- `reason=drift`: The camera moved, but there is no such proof. A camera can also move with its own tracking, so a lease can start and then ends the hold.
+
+Patrol sets the reason when the hold starts. If a person starts to move the camera later in a hold for `drift`, the reason stays `drift`.
+
+```text
+lease 12 held by tracker — patrol paused
+lease 12 ended — patrol resumes
 ```
 
 ### Patrol Schedule
@@ -790,6 +834,8 @@ To confirm that patrol still runs while the log is silent, watch a camera in the
 > **NOTE:** `echo test > /proc/<MainPID>/fd/1` does not test the journald connection. The service's stdout is a socket, and Linux does not open a socket through `/proc`. The command fails with `No such device or address` also when logging works. Earlier versions of this README gave that command as a test.
 ## Maintenance
 
+An upgrade from a version before 1.11.0 uses the installer of that version, which does not install `lease.sh`. Patrol works without it. Run `install.sh` a second time if you use the camera lease.
+
 Upgrades from versions before 1.2.0 use that version's installer: the daemon logs the version, but `install-info` records the commit after the next `install.sh` run.
 
 ```bash
@@ -818,6 +864,7 @@ The discovery header reports the installed version and commit. Each camera block
 
 - **ptz-patrol.sh**: Main entrypoint — discovers cameras and launches parallel patrol loops with per-process isolation and graceful shutdown
 - **api.sh**: Shared library for auth, HTTP with retry, config caching, motion/tracking detection, PTZ position queries, and log level filtering
+- **lease.sh**: Lease requests of an external tracker (see Camera Lease). It uses the lease functions of `api.sh`
 - **discover.sh**: PTZ camera discovery and config dump (dual-mode: sourceable + standalone). Fetches presets from the per-camera `/ptz/preset` endpoint (the `ptzPresetPositions` field on camera objects is empty on many firmware versions)
 - **patrol.sh**: Core per-camera patrol loop with manual control detection, active dwell monitoring, and error resilience
 - **config.json.example**: Example configuration template (copied to `config.json` on install)
