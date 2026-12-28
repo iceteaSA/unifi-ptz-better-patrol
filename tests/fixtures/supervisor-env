@@ -9,6 +9,10 @@
 # camera list request.
 # SUP_PTZ is a JSON object for the "ptz" field of each camera in the list.
 # SUP_TRACE_WRITES=1 also writes the PATCH requests to the trace.
+# SUP_TYPES is the JSON array of the auto-tracking types in the camera list.
+# SUP_DISABLE_CODE is the reply to a PATCH that turns off auto-tracking. 000 is a timeout.
+# SUP_MOVE_CODE is the reply to a move request.
+# SUP_LEASE_ON_DISABLE=1 makes a lease for the camera during that PATCH.
 # SUP_LIST_401 is the number of the camera list request that gets HTTP 401.
 
 printf() {
@@ -77,7 +81,7 @@ jq() {
 }
 
 curl() {
-  local url="" out="" headers="" cookie="" jar="" write_code=0 code=200 body='{}' who data=""
+  local url="" out="" headers="" cookie="" jar="" write_code=0 code=200 body='{}' who data="" method=GET
   while (( $# )); do
     case "$1" in
       -o) out=$2; shift ;;
@@ -85,12 +89,24 @@ curl() {
       -c) jar=$2 cookie=${2%.new}; shift ;;
       -w) write_code=1; shift ;;
       -d) data=$2; shift ;;
-      -X|-H|-b|--header|--connect-timeout|--max-time|--data-binary) shift ;;
+      -X) method=$2; shift ;;
+      -H|-b|--header|--connect-timeout|--max-time|--data-binary) shift ;;
       https://*) url=$1 ;;
     esac
     shift
   done
-  if [[ "${SUP_TRACE_WRITES:-0}" == 1 && -n "$data" ]]; then builtin printf 'patch %s %s\n' "${url##*/}" "$data" >> "$SUP_DIR/trace"; fi
+  if [[ "$url" == */move ]]; then
+    builtin printf 'move %s %s %s\n' "$method" "${url#*/proxy/protect/api}" "$data" >> "$SUP_DIR/trace"
+    code=${SUP_MOVE_CODE:-200}
+  elif [[ "${SUP_TRACE_WRITES:-0}" == 1 && -n "$data" ]]; then builtin printf 'patch %s %s\n' "${url##*/}" "$data" >> "$SUP_DIR/trace"; fi
+  if [[ "$data" == '{"smartDetectSettings":{"autoTrackingObjectTypes":[]}}' ]]; then
+    code=${SUP_DISABLE_CODE:-200}
+    if [[ "${SUP_LEASE_ON_DISABLE:-0}" == 1 ]]; then
+      mkdir -p "$LEASE_DIR"
+      builtin printf 'seq=7 expires=1015000 owner=tracker\n' > "$LEASE_DIR/${url##*/}"
+      builtin printf '7\n' > "$LEASE_DIR/${url##*/}.seq"
+    fi
+  fi
   case "$url" in
     */api/auth/login)
       [[ -s "$SUP_DIR/main-cookie" ]] || builtin printf '%s' "$cookie" > "$SUP_DIR/main-cookie"
@@ -120,6 +136,7 @@ curl() {
         body="${body%]},{\"id\":\"cam$number\",\"name\":\"Cam$number\",\"state\":\"$state\",\"featureFlags\":{\"isPtz\":true}}]"
       done
       if [[ -n "${SUP_PTZ:-}" ]]; then body=${body//'"featureFlags"'/"\"ptz\":$SUP_PTZ,\"featureFlags\""}; fi
+      if [[ -n "${SUP_TYPES:-}" ]]; then body=${body//'"featureFlags"'/"\"smartDetectSettings\":{\"autoTrackingObjectTypes\":$SUP_TYPES},\"featureFlags\""}; fi
       local pair part
       for pair in ${SUP_OFFLINE:-}; do
         [[ "${pair#*:}" == "$SUP_COUNT" ]] || continue
@@ -148,4 +165,5 @@ curl() {
     builtin printf '%s' "$body" > "$out"
   fi
   (( write_code == 0 )) || builtin printf '%s' "$code"
+  [[ "$code" != 000 ]] || return 28
 }

@@ -102,6 +102,7 @@ lease.sh      -> api.sh
   means the slot doesn't exist. **`goto/-1` is the home sentinel**, not a real preset.
 - `api_patch` sends a JSON request body (`Content-Type: application/json`).
   `api_post` sends a bodyless Protect POST.
+- `api_ptz_stop` sends `POST /cameras/{id}/move` with a continuous move of zero speed.
 - `PATCH /cameras/{id}` sets `smartDetectSettings.autoTrackingObjectTypes` to configured
   types on enable or `[]` on disable.
   Optional `smartDetectSettings.autoTrackingWithZoom` applies only on enable.
@@ -186,6 +187,9 @@ Break these and the camera ends up in a wrong state that nothing corrects.
   EXIT fires again after `exit 0`.
 - **Dynamic auto-tracking must be disabled on shutdown** (PATCH `[]` for every id in
   `_DYN_TRACKING_IDS`), otherwise cameras are left tracking with no supervisor.
+- After each request that turns off auto-tracking, call `api_stop_after_tracking`, also if the request failed.
+  Without the stop, the camera keeps the last speed of its tracker. Send a home goto only after the stop.
+  If a lease refused the request, send no stop.
 - Concurrency model: each camera has one background subshell with its **own** `api_init`,
   cookie jar, header file and temp files. A camera process starts on a private copy of the
   main session (`api_save_session`, `api_use_session`). It logs in at its start only if it

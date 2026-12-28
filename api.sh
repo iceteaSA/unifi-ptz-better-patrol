@@ -913,6 +913,37 @@ api_patch() {
     -d "$data"
 }
 
+# Stop a continuous move. A camera that does not move stays where it is.
+api_ptz_stop() {
+  local url="/cameras/$1/move"
+  _api_camera_write "$url" curl -k --connect-timeout 3 --max-time 10 -s -o /dev/null -w "%{http_code}" -X POST \
+    "$_NVR_ADDRESS/proxy/protect/api$url" \
+    -H "@$_AUTH_HEADERS_TEMP" \
+    --header "Content-Type: application/json" \
+    -b "$_COOKIE_TEMP" \
+    -d '{"type":"continuous","payload":{"x":0,"y":0,"z":0}}'
+}
+
+# Call this after each request that turns off auto-tracking, also after one that
+# failed: the tracker can be off then. Without a stop, the camera keeps the last speed
+# of its tracker for 20 seconds or more. There is no retry, because systemd ends a
+# shutdown that takes too long, and the next cameras would then keep their tracking.
+# Arguments: cam_id log_tag [log_prefix]
+api_stop_after_tracking() {
+  local cam_id=$1 tag=$2 prefix=${3:-} code
+  code=$(api_ptz_stop "$cam_id") || true
+  if [[ "$code" == leased ]]; then
+    log "$tag" "info" "${prefix}a lease is valid — camera stop not sent"
+    return 0
+  fi
+  _lease_note_command
+  if [[ "$code" == 2?? ]]; then
+    log "$tag" "info" "${prefix}Camera stop sent after auto-tracking was turned off (HTTP $code)"
+  else
+    log "$tag" "warn" "${prefix}Camera stop failed after auto-tracking was turned off (HTTP ${code:-timeout})"
+  fi
+}
+
 # GET with retry: echoes body on success and returns 0; returns 1 on failure.
 # Detects 401/403 and re-authenticates automatically.
 # Uses _LAST_BODY / _LAST_HTTP_CODE globals set by api_get() — no subshell.
