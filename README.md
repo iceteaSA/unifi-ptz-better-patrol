@@ -439,6 +439,7 @@ When enabled, the script will:
 3. If the camera tracks a target, patrol holds until detection clears, then advances to the **next** preset (not back to the one the camera tracked away from)
 4. PTZ drift detection is suppressed while tracking is enabled (camera movement from tracking is not external control)
 5. Disable auto-tracking on schedule pause (re-enable on resume) and shutdown
+6. Stop the camera immediately after each request that disables auto-tracking, before a home goto. Without this stop, the camera can continue at the last speed of its tracker. During a lease, the lease owner must stop the camera
 
 This is per-camera configurable — you can enable it on specific cameras via `camera_overrides`.
 
@@ -766,6 +767,7 @@ Key operational signals:
 # Graceful shutdown
 [2026-03-10 13:00:00] [INFO] [main] Shutdown requested — stopping all patrols
 [2026-03-10 13:00:00] [INFO] [main] Disabling dynamic auto-tracking...
+[2026-03-10 13:00:00] [INFO] [main] Front Door: Camera stop sent after auto-tracking was turned off (HTTP 200)
 [2026-03-10 13:00:00] [INFO] [main] Sending cameras to home position...
 [2026-03-10 13:00:01] [INFO] [main] Shutdown complete
 ```

@@ -735,6 +735,7 @@ is_within_schedule() {
 #   types_json: validated object types to enable, '[]' to disable
 #   action_label: "enabled" or "disabled" (for logging)
 #   zoom: "true", "false" or "null" — sent only when enabling
+# A disable request also stops the camera, unless a lease prevented the request.
 # Returns 3 without a log line if a lease prevented the request.
 set_auto_tracking() {
   local cam_id=$1 cam_name=$2 types_json=$3 action_label=$4
@@ -743,19 +744,20 @@ set_auto_tracking() {
     zoom_field=",\"autoTrackingWithZoom\":$zoom"
   fi
   api_ensure_auth
-  local code
+  local code rc=0
   code=$(api_patch "/cameras/$cam_id" \
     "{\"smartDetectSettings\":{\"autoTrackingObjectTypes\":$types_json$zoom_field}}") || true
   if [[ "$code" == "200" ]]; then
     _lease_note_command
     log "$cam_name" "info" "Auto-tracking $action_label ($types_json)"
-    return 0
   elif [[ "$code" == leased ]]; then
     return 3
   else
     log "$cam_name" "warn" "Failed to set auto-tracking (HTTP ${code:-timeout})"
-    return 1
+    rc=1
   fi
+  [[ "$types_json" != "[]" ]] || api_stop_after_tracking "$cam_id" "$cam_name"
+  return "$rc"
 }
 
 # Try a failed enable request again, at most once in 60 seconds.
@@ -1884,6 +1886,14 @@ patrol_camera() {
     if ! is_within_schedule "$sched_start" "$sched_end" "$sched_days" "$sched_constrain_start_minute" "$sched_constrain_end_minute"; then
       if (( schedule_paused == 0 )); then
         log "$cam_name" "info" "Outside schedule window (${sched_start}-${sched_end}${constrain_info}) — pausing patrol"
+        # Disable dynamic auto-tracking while paused. This includes a camera stop, which
+        # would also stop a home goto that came before it.
+        if [[ "$dyn_tracking" == "true" ]] && (( tracking_enabled == 1 )); then
+          local disable_rc=0
+          set_auto_tracking "$cam_id" "$cam_name" "[]" "disabled" || disable_rc=$?
+          if (( disable_rc == 3 )); then continue; fi
+          tracking_enabled=0
+        fi
         if [[ "$sched_home" == "true" ]]; then
           local home_code
           api_post_with_retry "/cameras/$cam_id/ptz/goto/-1" 2 3 >/dev/null || true
@@ -1895,13 +1905,6 @@ patrol_camera() {
           else
             log "$cam_name" "warn" "Failed to send to home position (HTTP ${home_code:-timeout})"
           fi
-        fi
-        # Disable dynamic auto-tracking while paused
-        if [[ "$dyn_tracking" == "true" ]] && (( tracking_enabled == 1 )); then
-          local disable_rc=0
-          set_auto_tracking "$cam_id" "$cam_name" "[]" "disabled" || disable_rc=$?
-          if (( disable_rc == 3 )); then continue; fi
-          tracking_enabled=0
         fi
         schedule_paused=1
         cue_no_goto=0

@@ -38,7 +38,11 @@ shutdown() {
       log "main" "info" "Disabling dynamic auto-tracking..."
       for cam_id in "${_DYN_TRACKING_IDS[@]}"; do
         write_code=$(api_patch "/cameras/$cam_id" '{"smartDetectSettings":{"autoTrackingObjectTypes":[]}}') || true
-        [[ "$write_code" != leased ]] || log "main" "warn" "${_CAMERA_NAMES[$cam_id]}: a lease is valid — auto-tracking stays on"
+        if [[ "$write_code" == leased ]]; then
+          log "main" "warn" "${_CAMERA_NAMES[$cam_id]}: a lease is valid — auto-tracking stays on"
+        else
+          api_stop_after_tracking "$cam_id" "main" "${_CAMERA_NAMES[$cam_id]}: "
+        fi
       done
     fi
 
@@ -204,6 +208,7 @@ setup_camera() {
       else
         log "main" "warn" "$cam_name: failed to disable auto-tracking (HTTP ${setup_code:-timeout})"
       fi
+      api_stop_after_tracking "$cam_id" "main" "$cam_name: "
     fi
   fi
 }
