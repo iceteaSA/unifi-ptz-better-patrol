@@ -488,3 +488,32 @@ ENDED='lease 1 ended — patrol resumes'
   [ "$output" = "$with" ]
   [ "$(writes)" = "$with_writes" ]
 }
+
+@test "a lease in a dwell pauses patrol also while the camera state is not readable" {
+  LEASE_CONFIG='{"dwell_seconds":60,"ptz_settle_seconds":2}'
+  at() {
+    case "$1" in
+      1008) printf 'not json' > "$STATE" ;;
+      1014) lease_ssh "acquire $CAM 15 tracker" > /dev/null ;;
+    esac
+  }
+  LEASE_LIMIT=1036
+  run lease_patrol
+  # A failed read has two attempts of 3 seconds, and the poll interval is 5 seconds.
+  local held; held=$(sed -n "s/^\([0-9]*\) .*$HELD.*/\1/p" <<< "$output")
+  [ -n "$held" ]
+  (( held <= 1025 ))
+}
+
+@test "the end of a lease removes the move baseline from before it" {
+  local cam_id=$CAM cam_name=Eye lease_ended_at=0 external_control_until=0 sched_home=false expected_pan=5 goto_start=1/2/3
+  _patrol_lease_init
+  _MOVE_BASELINE=1700000000000 _MOVE_VALUE=1700000010000 _LAST_LIVE_POSITION=1/2/3
+  lease_person_moved
+  lease_ssh "acquire $CAM 10 tracker"; lease_ssh "release $CAM 1"
+  _patrol_lease_gate
+  [ -z "$_MOVE_BASELINE" ]
+  ! lease_person_moved || false
+  [ "$expected_pan" -eq -1 ]
+  [ -z "$goto_start$_LAST_LIVE_POSITION" ]
+}
