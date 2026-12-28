@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.11.1](https://github.com/iceteaSA/unifi-ptz-better-patrol/compare/v1.11.0...v1.11.1) (2026-12-28)
+
+
+### Bug Fixes
+
+* stop the camera after auto-tracking is turned off ([#60](https://github.com/iceteaSA/unifi-ptz-better-patrol/issues/60)) ([04b7295](https://github.com/iceteaSA/unifi-ptz-better-patrol/commit/04b7295d7350880d3a1da0b65bc98819734fbf40))
+
 ## [1.11.0](https://github.com/iceteaSA/unifi-ptz-better-patrol/compare/v1.10.3...v1.11.0) (2026-12-28)
 
 
