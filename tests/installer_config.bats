@@ -47,3 +47,14 @@ load installer_config_helper
   [ "$status" -eq 0 ]
   [ "$output" = 'UnsetEnvironment=http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY no_proxy NO_PROXY' ]
 }
+
+@test "install puts lease.sh in place with mode 755, and the release has the file" {
+  run installer_scripts_probe
+  [ "$status" -eq 0 ]
+  assert_contains "$output" 'api.sh lease.sh'
+  assert_contains "$output" '__lease_mode=755'
+  assert_contains "$(< "$BATS_TEST_DIRNAME/../.github/scripts/release-assets.sh")" $'\n  lease.sh\n'
+  # The install must not give a different host access to the recorder.
+  run grep -n 'authorized_keys\|ssh-keygen' "$BATS_TEST_DIRNAME/../install.sh"
+  [ "$status" -eq 1 ]
+}

@@ -7,6 +7,8 @@ SCRIPT_DIR="${SCRIPT_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
 CONFIG_FILE="${CONFIG_FILE:-$SCRIPT_DIR/config.json}"
 LOGIN_LIMIT_DIR="${LOGIN_LIMIT_DIR:-/run/ptz-patrol}"
 UPTIME_FILE="${UPTIME_FILE:-/proc/uptime}"
+LEASE_DIR="${LEASE_DIR:-/run/ptz-patrol/lease}"
+MANUAL_DIR="${MANUAL_DIR:-/run/ptz-patrol/manual}"
 
 # --- Private globals (per-process after fork) ---
 _COOKIE_TEMP=""
@@ -549,6 +551,221 @@ api_ensure_auth() {
 }
 
 # ---------------------------------------------------------------------------
+# Camera lease
+# ---------------------------------------------------------------------------
+
+# lease.sh gives the camera to an external tracker for some seconds. These
+# functions are here and not in lease.sh, because an installer of an older version
+# does not install lease.sh, and patrol must also start then.
+#
+# LEASE_DIR has these files for each camera:
+#   ID       seq=N expires=UPTIME_MS owner=NAME
+#   ID.seq   the last sequence number
+#   ID.end   seq=N ended=UPTIME_MS, when a lease ended before its expiry
+#   ID.lock  the lock for each write to the camera and to these files
+# A new lease writes ID before ID.seq. Thus a reader without the lock must read
+# ID.seq first, or it can see a new number with no lease.
+LEASE_MAX_MS=15000
+_LEASE_FD=""
+_LEASE_NOW_MS=0
+_LEASE_SEQ=""
+_LEASE_EXPIRES=0
+_LEASE_OWNER=""
+_LEASE_LEFT_MS=0
+_LEASE_LAST_SEQ=""
+_LEASE_ENDED_MS=0
+_MANUAL_LEFT_MS=0
+_MANUAL_WARNED=0
+# Protect changes ptz.recentMoveAutoTrackResumeAtTs when a person moves the camera.
+# The times are uptimes in ms. An empty value is not known.
+_LAST_GET_AT=0
+_LAST_COMMAND_AT=0
+_MOVE_READ_AT=0
+_MOVE_VALUE=""
+_MOVE_BASELINE=""
+# The last lease that the patrol of this process knows. Empty in the main process.
+_LEASE_SEEN=""
+
+# Set _LEASE_NOW_MS. Uptime does not change with a step of the wall clock.
+_lease_uptime() {
+  local up=""
+  _LEASE_NOW_MS=0
+  { read -r up _ < "$UPTIME_FILE"; } 2>/dev/null || true
+  [[ "$up" =~ ^([0-9]{1,11})(\.([0-9]+))?$ ]] || return 1
+  local fraction="${BASH_REMATCH[3]}000"
+  _LEASE_NOW_MS=$(( 10#${BASH_REMATCH[1]} * 1000 + 10#${fraction:0:3} ))
+}
+
+# Make a private directory. Other users read a different directory in its parent,
+# so the parent must not be private. A different process can make the directory first.
+_lease_make_dir() (
+  umask 022
+  mkdir -p "${1%/*}" || exit 1
+  umask 077
+  mkdir "$1" || [[ -d "$1" ]]
+) 2>/dev/null
+
+# Returns 1 if a different process keeps the lock, and 2 if the lock is not usable.
+lease_lock() {
+  local cam_id=$1 wait_s=$2 rc=0
+  _LEASE_FD=""
+  # The id becomes a file name.
+  [[ "$cam_id" =~ ^[A-Za-z0-9_-]+$ ]] || return 2
+  [[ -d "$LEASE_DIR" ]] || _lease_make_dir "$LEASE_DIR" || return 2
+  [[ -e "$LEASE_DIR/$cam_id.lock" ]] || ( umask 077; : >> "$LEASE_DIR/$cam_id.lock" ) 2>/dev/null || return 2
+  { exec {_LEASE_FD}>>"$LEASE_DIR/$cam_id.lock"; } 2>/dev/null || { _LEASE_FD=""; return 2; }
+  flock -w "$wait_s" "$_LEASE_FD" 2>/dev/null || rc=$?
+  (( rc != 0 )) || return 0
+  lease_unlock
+  (( rc == 1 )) || return 2
+  return 1
+}
+
+lease_unlock() {
+  [[ -n "$_LEASE_FD" ]] || return 0
+  exec {_LEASE_FD}>&-
+  _LEASE_FD=""
+}
+
+# Set _LEASE_LAST_SEQ to the last sequence number, or empty if there is none.
+lease_read_last() {
+  local line=""
+  _LEASE_LAST_SEQ=""
+  { read -r line < "$LEASE_DIR/$1.seq"; } 2>/dev/null || true
+  [[ ! "$line" =~ ^[1-9][0-9]{0,14}$ ]] || _LEASE_LAST_SEQ=$line
+}
+
+# Returns 0 if the lease of the camera is valid. The other _LEASE_ values are
+# also set for a lease that expired.
+lease_active() {
+  local line=""
+  _LEASE_SEQ=""; _LEASE_EXPIRES=0; _LEASE_OWNER=""; _LEASE_LEFT_MS=0
+  { read -r line < "$LEASE_DIR/$1"; } 2>/dev/null || true
+  [[ "$line" =~ ^seq=([1-9][0-9]{0,14})\ expires=([1-9][0-9]{0,14})\ owner=([A-Za-z0-9._-]{1,32})$ ]] || return 1
+  _LEASE_SEQ=${BASH_REMATCH[1]}; _LEASE_EXPIRES=${BASH_REMATCH[2]}; _LEASE_OWNER=${BASH_REMATCH[3]}
+  _lease_uptime || return 1
+  _LEASE_LEFT_MS=$(( _LEASE_EXPIRES - _LEASE_NOW_MS ))
+  # A longer remainder is not from lease.sh. It could stop the patrol for days.
+  (( _LEASE_LEFT_MS > 0 && _LEASE_LEFT_MS <= LEASE_MAX_MS ))
+}
+
+# Returns 0 if patrol must not write: a lease is valid, or a lease came after the
+# last one that this patrol knows. In the second case the reason for the write is
+# older than the moves of the tracker.
+lease_blocks_patrol() {
+  lease_read_last "$1"
+  lease_active "$1" && return 0
+  [[ -n "$_LEASE_SEEN" && -n "$_LEASE_LAST_SEQ" && "$_LEASE_LAST_SEQ" != "$_LEASE_SEEN" ]]
+}
+
+# Set _LEASE_ENDED_MS to the uptime at which the last lease ended, or 0 if there
+# was no lease. Use only when no lease is valid.
+lease_read_end() {
+  local line=""
+  _LEASE_ENDED_MS=0
+  lease_read_last "$1"
+  [[ -n "$_LEASE_LAST_SEQ" ]] || return 0
+  lease_active "$1" || true
+  _lease_uptime || return 0
+  { read -r line < "$LEASE_DIR/$1.end"; } 2>/dev/null || true
+  if [[ "$_LEASE_SEQ" == "$_LEASE_LAST_SEQ" ]]; then
+    _LEASE_ENDED_MS=$_LEASE_EXPIRES
+  elif [[ "$line" =~ ^seq=${_LEASE_LAST_SEQ}\ ended=([1-9][0-9]{0,14})$ ]]; then
+    _LEASE_ENDED_MS=${BASH_REMATCH[1]}
+  fi
+  if (( _LEASE_ENDED_MS == 0 || _LEASE_ENDED_MS > _LEASE_NOW_MS )); then _LEASE_ENDED_MS=$_LEASE_NOW_MS; fi
+}
+
+# Replace one state file. The rename hides partial content from other readers.
+_lease_store() {
+  local file=$1 line=$2
+  if ( umask 077; printf '%s\n' "$line" > "$file.tmp" && exec mv -f "$file.tmp" "$file" ) 2>/dev/null; then return 0; fi
+  rm -f "$file.tmp" 2>/dev/null
+  return 1
+}
+
+# A command of patrol can also change the move value, up to 3 seconds later.
+# Thus the value before the command is not a baseline after it.
+_lease_note_command() {
+  _lease_uptime || true
+  _LAST_COMMAND_AT=$_LEASE_NOW_MS
+  _MOVE_BASELINE=""
+}
+
+# Use the first value that patrol did not cause as the baseline.
+_lease_note_move() {
+  _MOVE_VALUE=$1
+  if [[ -z "$_MOVE_BASELINE" ]] && (( _MOVE_READ_AT - _LAST_COMMAND_AT >= 3000 )); then _MOVE_BASELINE=$_MOVE_VALUE; fi
+}
+
+# The only rule that finds a person behind a manual hold. Without this proof, the
+# camera can also have moved by its own tracking, and a lease must then be possible.
+lease_person_moved() {
+  [[ "$_MOVE_BASELINE" =~ ^[0-9]{1,15}$ && "$_MOVE_VALUE" =~ ^[0-9]{1,15}$ ]] && (( 10#$_MOVE_VALUE > 10#$_MOVE_BASELINE ))
+}
+
+# Returns 0 if there is proof that a person controls the camera. A hold with the
+# reason drift, or with no reason, is not such a proof. Sets _MANUAL_LEFT_MS.
+lease_manual_active() {
+  local line=""
+  _MANUAL_LEFT_MS=0
+  { read -r line < "$MANUAL_DIR/$1"; } 2>/dev/null || true
+  [[ "$line" =~ ^expires=([1-9][0-9]{0,14})\ reason=moved$ ]] || return 1
+  local expires=${BASH_REMATCH[1]}
+  _lease_uptime || return 1
+  _MANUAL_LEFT_MS=$(( expires - _LEASE_NOW_MS ))
+  (( _MANUAL_LEFT_MS > 0 ))
+}
+
+# Tell lease.sh that a manual hold starts or continues. Returns 1 if a lease came
+# first: the move was then possibly from the tracker, not from a person. The lock
+# makes sure that only one of the two starts.
+# Arguments: cam_id cam_name seconds reason (moved|drift)
+lease_manual_store() {
+  local cam_id=$1 rc=0
+  lease_lock "$cam_id" 3 || true
+  if lease_blocks_patrol "$cam_id"; then
+    lease_unlock
+    return 1
+  fi
+  { [[ -d "$MANUAL_DIR" ]] || _lease_make_dir "$MANUAL_DIR"; } &&
+    [[ "$cam_id" =~ ^[A-Za-z0-9_-]+$ ]] && _lease_uptime &&
+    _lease_store "$MANUAL_DIR/$cam_id" "expires=$(( _LEASE_NOW_MS + $3 * 1000 )) reason=$4" || rc=1
+  lease_unlock
+  if (( rc != 0 && _MANUAL_WARNED == 0 )); then
+    _MANUAL_WARNED=1
+    log "$2" "warn" "Cannot write the manual hold to $MANUAL_DIR — a lease can start during this hold"
+  fi
+  return 0
+}
+
+lease_manual_clear() { rm -f "$MANUAL_DIR/$1" 2>/dev/null || true; }
+
+# Each write to a camera goes through this function. It keeps the lock of the
+# camera during the lease check and the request, and at no other time.
+# Arguments: url command...
+# Prints the HTTP code, or "leased" if the lease prevented the write.
+_api_camera_write() {
+  local url=$1 cam_id rc=0 lock_rc=0
+  shift
+  cam_id=${url#/cameras/}; cam_id=${cam_id%%/*}
+  # A request of a different process ends in 10 seconds.
+  lease_lock "$cam_id" 12 || lock_rc=$?
+  if (( lock_rc == 1 )); then
+    printf '000'
+    return 1
+  fi
+  # If the lock is not usable, lease.sh gives no lease, and patrol continues.
+  if lease_blocks_patrol "$cam_id"; then
+    printf 'leased'
+  else
+    "$@" || rc=$?
+  fi
+  lease_unlock
+  return "$rc"
+}
+
+# ---------------------------------------------------------------------------
 # HTTP with retry
 # ---------------------------------------------------------------------------
 
@@ -560,6 +777,8 @@ api_get() {
   # curl can leave the previous body intact if no response bytes arrive.
   : > "$_BODY_TEMP"
   _LAST_CURL_RC=0
+  _lease_uptime || true
+  _LAST_GET_AT=$_LEASE_NOW_MS
   _LAST_HTTP_CODE=$(curl -k --connect-timeout 3 --max-time 10 -s -b "$_COOKIE_TEMP" \
     -H "@$_AUTH_HEADERS_TEMP" \
     -w '%{http_code}' -o "$_BODY_TEMP" \
@@ -575,7 +794,7 @@ api_get() {
 }
 
 api_post() {
-  curl -k --connect-timeout 3 --max-time 10 -s -o /dev/null -w "%{http_code}" -X POST \
+  _api_camera_write "$1" curl -k --connect-timeout 3 --max-time 10 -s -o /dev/null -w "%{http_code}" -X POST \
     "$_NVR_ADDRESS/proxy/protect/api$1" \
     -H "@$_AUTH_HEADERS_TEMP" \
     -b "$_COOKIE_TEMP"
@@ -583,7 +802,7 @@ api_post() {
 
 api_patch() {
   local url=$1 data=$2
-  curl -k --connect-timeout 3 --max-time 10 -s -o /dev/null -w "%{http_code}" -X PATCH \
+  _api_camera_write "$url" curl -k --connect-timeout 3 --max-time 10 -s -o /dev/null -w "%{http_code}" -X PATCH \
     "$_NVR_ADDRESS/proxy/protect/api$url" \
     -H "@$_AUTH_HEADERS_TEMP" \
     --header "Content-Type: application/json" \
@@ -640,12 +859,19 @@ api_post_with_retry() {
   for (( attempt = 1; attempt <= max_retries; attempt++ )); do
     code=$(api_post "$url")
     _LAST_HTTP_CODE="$code"
+    # Protect can also do a command whose reply did not come.
+    [[ "$code" == leased ]] || _lease_note_command
     case "$code" in
       200|204)
         _CONSECUTIVE_FAILURES=0
         _api_auth_accepted "$url"
         echo "$code"
         return 0
+        ;;
+      leased)
+        # The lease is not a failure of Protect, so there is no retry and no backoff.
+        echo "$code"
+        return 1
         ;;
       401|403)
         _api_reauth POST "$url" "$code" >&2 || break
@@ -688,6 +914,7 @@ api_get_camera_state() {
     return 1
   fi
   _CACHED_CAM_STATE="$_LAST_BODY"
+  _MOVE_READ_AT=$_LAST_GET_AT
   return 0
 }
 
@@ -792,6 +1019,7 @@ is_tracking() {
       return 0
     fi
     state="$_LAST_BODY"
+    _MOVE_READ_AT=$_LAST_GET_AT
   fi
 
   # Extract all needed fields in one jq invocation (6→1 process spawn)
@@ -804,14 +1032,15 @@ is_tracking() {
     (if ([.smartDetectSettings.autoTrackingObjectTypes[]?] | length) > 0 then "1" else "0" end),
     (.isMotionDetected // false),
     (.lastMotion // 0),
+    (.ptz.recentMoveAutoTrackResumeAtTs? | if type == "number" then floor else "-" end),
     (.name // "")
   ] | @tsv' 2>/dev/null) || {
     log "$cam_id" "warn" "Invalid camera state response — assuming active (fail-safe)"
     return 0
   }
 
-  local response_id_present cam_state tracking smart_detected tracking_capable motion_detected last_motion camera_name
-  IFS=$'\t' read -r response_id_present cam_state tracking smart_detected tracking_capable motion_detected last_motion camera_name <<< "$fields"
+  local response_id_present cam_state tracking smart_detected tracking_capable motion_detected last_motion move_value camera_name
+  IFS=$'\t' read -r response_id_present cam_state tracking smart_detected tracking_capable motion_detected last_motion move_value camera_name <<< "$fields"
 
   # An absent id makes the response unusable even when jq supplied defaults.
   if [[ "$response_id_present" != "1" ]]; then
@@ -819,6 +1048,7 @@ is_tracking() {
     return 0
   fi
   _LAST_CAM_NAME=$camera_name
+  _lease_note_move "$move_value"
 
   # Check camera is still connected
   _api_log_camera_state "$cam_id" "$cam_state"

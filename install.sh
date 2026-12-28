@@ -192,10 +192,11 @@ echo "=== PTZ Patrol Installer ==="
 install_deps
 
 # Install script files
-for f in install.sh api.sh discover.sh patrol.sh ptz-patrol.sh; do
+for f in install.sh api.sh lease.sh discover.sh patrol.sh ptz-patrol.sh; do
     get_file "$f" "$INSTALL_DIR/$f"
     chmod +x "$INSTALL_DIR/$f"
 done
+chmod 0755 "$INSTALL_DIR/lease.sh"
 get_file "VERSION" "$INSTALL_DIR/VERSION"
 chmod 0644 "$INSTALL_DIR/VERSION"
 

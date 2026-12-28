@@ -54,6 +54,80 @@ _patrol_record_good_move() {
 }
 
 # ---------------------------------------------------------------------------
+# Camera lease
+# ---------------------------------------------------------------------------
+
+# Returns 0 if a lease is valid or came after the last one that this patrol knows.
+# It does not wait. The caller must go to the top of the main loop, for the gate.
+_patrol_lease_changed() { lease_blocks_patrol "$cam_id"; }
+
+# Remember the last lease of an earlier patrol process. A lease that is valid now
+# must stay visible to the gate, also if it ends before the first check.
+_patrol_lease_init() {
+  lease_read_last "$cam_id"
+  _LEASE_SEEN=${_LEASE_LAST_SEQ:-0}
+  if lease_active "$cam_id"; then
+    _LEASE_SEEN=$(( _LEASE_SEQ - 1 ))
+  else
+    lease_read_end "$cam_id"
+    lease_ended_at=$_LEASE_ENDED_MS
+  fi
+}
+
+# Wait until no lease is valid. Returns 1 immediately if there was no lease.
+# Reads cam_id, cam_name and poll_interval_s from the caller. Sends nothing to the
+# camera. Changes _LEASE_SEEN, so the next write is permitted.
+_patrol_lease_wait() {
+  local logged=""
+  lease_blocks_patrol "$cam_id" || return 1
+  while lease_active "$cam_id"; do
+    if [[ "$_LEASE_SEQ" != "$logged" ]]; then
+      logged=$_LEASE_SEQ
+      log "$cam_name" "info" "lease $_LEASE_SEQ held by $_LEASE_OWNER — patrol paused"
+    fi
+    # A camera process can wait before patrol_camera makes the status variables.
+    [[ -z "${status_state+x}" ]] || _patrol_status_tick holding_activity
+    sleep "${poll_interval_s:-5}"
+    api_ensure_auth || true
+  done
+  lease_read_end "$cam_id"
+  _LEASE_SEEN=${_LEASE_LAST_SEQ:-${logged:-0}}
+  log "$cam_name" "info" "lease $_LEASE_SEEN ended — patrol resumes"
+}
+
+# Pause for a lease, and then forget all that patrol knew about the camera before
+# it. Returns 0 if there was a lease. The caller must then go to the top of the main
+# loop, so that the usual activity check comes before the next goto.
+# Writes these variables of patrol_camera through Bash dynamic scope: the target,
+# acquisition, cue, nadir, manual-hold and drift state, and lease_ended_at.
+_patrol_lease_gate() {
+  _patrol_lease_wait || return 1
+  # The tracker can have changed the move value.
+  _MOVE_BASELINE=""
+  lease_ended_at=$_LEASE_ENDED_MS
+  _LAST_LIVE_POSITION=""; goto_start=""
+  expected_pan=-1; expected_tilt=-1; expected_zoom=-1
+  last_commanded_slot=-1; step_goto_idx=-1
+  status_slot=""
+  acquisition_state="none"; acquisition_streak=0
+  goto_retry_count=0
+  own_event_since=0; own_event_capped=0
+  top_drift_attempts=0; top_drift_streak=0; top_previous_drift=0
+  cue_pending=-1; cue_in_progress=0; cue_resume=0; cue_no_goto=0; cue_slot=-1
+  nadir_event_cutoff=0
+  status_idle_state=patrolling; status_cue_camera=""
+  if (( external_control_until > 0 )); then lease_manual_clear "$cam_id"; fi
+  external_control_until=0; hold_started_at=0; hold_extended=0
+  hold_home_pan=-1; hold_home_tilt=-1; hold_home_zoom=-1; hold_home_streak=0
+  hold_previous_position=()
+  # The lease can have prevented the enable request.
+  tracking_attempt_at=0
+  # The tracker moved the camera away from home, so the pause must start again.
+  if [[ "$sched_home" == "true" ]]; then schedule_paused=0; fi
+  return 0
+}
+
+# ---------------------------------------------------------------------------
 # Manual control detection
 # ---------------------------------------------------------------------------
 
@@ -344,6 +418,8 @@ _patrol_hold_own_smart_event() {
     held=1
     _patrol_status_tick holding_activity "$now"
     sleep "$poll_iv"
+    # The caller checks the position only after the lease gate.
+    if _patrol_lease_changed; then return 1; fi
     api_ensure_auth
   done
 }
@@ -373,6 +449,7 @@ _patrol_reissue_failed_goto() {
   api_post_with_retry "/cameras/$cam_id/ptz/goto/$slot" 2 3 >/dev/null || true
   code="$_LAST_HTTP_CODE"
   case "$code" in
+    leased) goto_retry_count=$(( goto_retry_count - 1 )) ;;
     200|204)
       last_goto_ts=$(date +%s)
       _patrol_record_goto_start
@@ -631,6 +708,7 @@ is_within_schedule() {
 #   types_json: validated object types to enable, '[]' to disable
 #   action_label: "enabled" or "disabled" (for logging)
 #   zoom: "true", "false" or "null" — sent only when enabling
+# Returns 3 without a log line if a lease prevented the request.
 set_auto_tracking() {
   local cam_id=$1 cam_name=$2 types_json=$3 action_label=$4
   local zoom=${5:-null} zoom_field=""
@@ -642,8 +720,11 @@ set_auto_tracking() {
   code=$(api_patch "/cameras/$cam_id" \
     "{\"smartDetectSettings\":{\"autoTrackingObjectTypes\":$types_json$zoom_field}}") || true
   if [[ "$code" == "200" ]]; then
+    _lease_note_command
     log "$cam_name" "info" "Auto-tracking $action_label ($types_json)"
     return 0
+  elif [[ "$code" == leased ]]; then
+    return 3
   else
     log "$cam_name" "warn" "Failed to set auto-tracking (HTTP ${code:-timeout})"
     return 1
@@ -966,7 +1047,7 @@ _patrol_poll_cues() {
   local reacquire=${1:-0}
   local now cutoff recent_cutoff id src start zones now_zones types rows i j etype zone_id zone_match priority matched_zone key snapshot
   local debug=$(( _LOG_LEVEL >= 3 ))
-  local poll_error=0
+  local poll_error=0 lease_cutoff=0
   local -a event_cameras=() event_types=() event_ids=() event_starts=() event_zones=() event_now_zones=() tokens=() zone_tokens=() event_debug=()
   local -A cue_skip_reasons=()
   cue_no_goto=0
@@ -1025,11 +1106,28 @@ _patrol_poll_cues() {
     event_now_zones+=("$now_zones")
     event_debug+=("$snapshot")
   done <<< "$rows"
+  # The tracker followed the group of an older event. A late cue from that event
+  # would move the camera back to the side that the group left.
+  if (( ${lease_ended_at:-0} > 0 )); then
+    if ! _lease_uptime; then
+      lease_cutoff=$(( now * 1000 ))
+    elif (( _LEASE_NOW_MS - lease_ended_at > 180000 )); then
+      lease_ended_at=0
+    else
+      # Calculate this at each poll, because the wall clock can step. The added
+      # second is the fraction that the wall time does not show.
+      lease_cutoff=$(( (now + 1) * 1000 - (_LEASE_NOW_MS - lease_ended_at) ))
+    fi
+  fi
   # Current zone presence has priority over a recent event with another status.
   for (( priority=1; priority>=0; priority-- )); do
   for (( i=0; i<${#cue_slots[@]}; i++ )); do
     (( i != ${nadir_cue_index:--1} )) || continue
     for (( j=0; j<${#event_cameras[@]}; j++ )); do
+      if (( event_starts[j] < lease_cutoff )); then
+        (( debug == 0 )) || cue_skip_reasons["$i:$j"]=before-lease-end
+        continue
+      fi
       if (( ${nadir_event_cutoff:-0} > 0 && event_starts[j] < nadir_event_cutoff )); then
         (( debug == 0 )) || cue_skip_reasons["$i:$j"]=before-nadir
         continue
@@ -1172,7 +1270,11 @@ _patrol_refresh_camera_name() {
 }
 
 # Use caller scope so all three detection paths initialize the same hold state.
+# Returns 1 without a hold if a lease came first.
 _patrol_start_manual_hold() {
+  manual_reason=drift
+  if lease_person_moved; then manual_reason=moved; fi
+  lease_manual_store "$cam_id" "$cam_name" "$manual_hold" "$manual_reason" || return 1
   hold_started_at=$(date +%s)
   external_control_until=$(( hold_started_at + manual_hold ))
   _LAST_LIVE_POSITION=""
@@ -1218,6 +1320,7 @@ _patrol_home_dwell() {
   api_post_with_retry "/cameras/$cam_id/ptz/goto/-1" 2 3 >/dev/null || true
   hbc_code="$_LAST_HTTP_CODE"
 
+  if [[ "$hbc_code" == leased ]]; then return 1; fi
   if [[ "$hbc_code" != "200" && "$hbc_code" != "204" ]]; then
     log "$cam_name" "warn" "Failed to go home between cycles (HTTP ${hbc_code:-timeout})"
     return 0  # Not interrupted — just skip the home dwell
@@ -1250,6 +1353,7 @@ _patrol_home_dwell() {
     hbc_poll=$(( hbc_remaining < poll_iv_s ? hbc_remaining : poll_iv_s ))
     sleep "$hbc_poll"
     hbc_remaining=$(( hbc_remaining - hbc_poll ))
+    if _patrol_lease_gate; then return 1; fi
 
     # Single API fetch per poll cycle (for tracking check).
     # On failure, skip this poll cycle (fail-safe: hold position).
@@ -1338,6 +1442,9 @@ _patrol_home_dwell() {
     fi
     _patrol_status_activity "$activity_active" "$_LAST_ACTIVITY_KNOWN" "$now"
 
+    # The requests of this poll can take many seconds.
+    if _patrol_lease_changed; then return 1; fi
+
     # Check for external control (pan/tilt/zoom drift).
     # Skip when live auto-tracking is enabled — the camera may have moved to track.
     if (( home_sampled == 1 && home_baseline_ready == 0 && _LAST_TRACKING_ACTIVE == 0 )); then
@@ -1355,7 +1462,7 @@ _patrol_home_dwell() {
         # Retain at least 75% of the previous drift. A ratio handles pan/tilt
         # and zoom's different motor-step scales while rejecting convergence.
         if (( home_drift_streak > 0 && _LAST_DRIFT_MAGNITUDE * 4 >= home_previous_drift * 3 )); then
-          _patrol_start_manual_hold
+          _patrol_start_manual_hold || return 1
           log "$cam_name" "info" "External control detected during home dwell — holding patrol for ${manual_hold}s"
           _patrol_status_tick holding_manual "$now"
           home_drift_attempts=0
@@ -1669,7 +1776,7 @@ patrol_camera() {
   local goto_retry_limit=2
   local own_event_since=0 own_event_poll_failed=0 own_event_capped=0
   local smart_flag_stale_since=0 smart_latch_check_at=0 smart_latch_poll_failed=0 smart_hold_poll_failed=0
-  local external_control_until=0 hold_started_at=0 hold_extended=0
+  local external_control_until=0 hold_started_at=0 hold_extended=0 manual_reason=drift
   local hold_home_pan=-1 hold_home_tilt=-1 hold_home_zoom=-1 hold_home_streak=0
   local -a hold_previous_position=()
   local schedule_paused=0
@@ -1678,6 +1785,9 @@ patrol_camera() {
   local top_drift_attempts=0 top_drift_streak=0 top_previous_drift=0
   local top_drift_attempt_limit=3
   local startup_settle_pending=1
+  # Uptime in ms. Cues ignore the events that started before this time.
+  local lease_ended_at=0
+  _patrol_lease_init
 
   # Enable auto-tracking once at patrol start (stays on permanently).
   # Only disabled on schedule pause and shutdown. The main loop retries a failure.
@@ -1689,6 +1799,7 @@ patrol_camera() {
   fi
 
   while true; do
+    _patrol_lease_gate || true
     if (( cue_in_progress && cue_pending < 0 )); then
       _patrol_end_cue_hold
     fi
@@ -1702,6 +1813,7 @@ patrol_camera() {
           local home_code
           api_post_with_retry "/cameras/$cam_id/ptz/goto/-1" 2 3 >/dev/null || true
           home_code="$_LAST_HTTP_CODE"
+          if [[ "$home_code" == leased ]]; then continue; fi
           if [[ "$home_code" == "200" || "$home_code" == "204" ]]; then
             status_slot=-1
             log "$cam_name" "info" "Sent to home position"
@@ -1711,7 +1823,9 @@ patrol_camera() {
         fi
         # Disable dynamic auto-tracking while paused
         if [[ "$dyn_tracking" == "true" ]] && (( tracking_enabled == 1 )); then
-          set_auto_tracking "$cam_id" "$cam_name" "[]" "disabled"
+          local disable_rc=0
+          set_auto_tracking "$cam_id" "$cam_name" "[]" "disabled" || disable_rc=$?
+          if (( disable_rc == 3 )); then continue; fi
           tracking_enabled=0
         fi
         schedule_paused=1
@@ -1746,6 +1860,7 @@ patrol_camera() {
       backoff=$(api_backoff_delay 10 120)
       log "$cam_name" "warn" "$_CONSECUTIVE_FAILURES consecutive failures — backing off ${backoff}s"
       sleep "$backoff"
+      if _patrol_lease_changed; then continue; fi
       api_ensure_auth
     fi
 
@@ -1776,6 +1891,7 @@ patrol_camera() {
         fi
         if (( hold_home_streak < 2 )) && [[ -n "${hold_previous_position[0]:-}" ]] &&
             ! _patrol_hold_position_matches "$hold_live_pan" "$hold_live_tilt" "$hold_live_zoom" "${hold_previous_position[@]}"; then
+          if ! lease_manual_store "$cam_id" "$cam_name" "$manual_hold" "$manual_reason"; then continue; fi
           external_control_until=$(( now + manual_hold ))
           if (( hold_extended == 0 )); then
             log "$cam_name" "info" "Manual control continues — extending hold"
@@ -1803,6 +1919,7 @@ patrol_camera() {
       acquisition_state="acquiring"
       acquisition_streak=0
       external_control_until=0
+      lease_manual_clear "$cam_id"
       cue_no_goto=0
       top_drift_attempts=0
       top_drift_streak=0
@@ -1855,6 +1972,9 @@ patrol_camera() {
       unknown_hold_seconds=0
     fi
 
+    # The requests of this poll can take many seconds.
+    if _patrol_lease_changed; then continue; fi
+
     if (( _LAST_TRACKING_ACTIVE == 0 )); then
       local external_controlled=0
       is_externally_controlled "$cam_id" "$cam_name" "$settle_seconds" "$last_goto_ts" "$expected_pan" "$expected_tilt" "$expected_zoom" "$acquisition_state" "$acquisition_streak" "$goto_start"
@@ -1876,7 +1996,7 @@ patrol_camera() {
       fi
       if (( external_controlled == 0 )); then
         if (( top_drift_streak > 0 && _LAST_DRIFT_MAGNITUDE * 4 >= top_previous_drift * 3 )); then
-          _patrol_start_manual_hold
+          if ! _patrol_start_manual_hold; then continue; fi
           log "$cam_name" "info" "External control detected — holding patrol for ${manual_hold}s"
           _patrol_status_tick holding_manual "$now"
           top_drift_attempts=0
@@ -2015,6 +2135,7 @@ patrol_camera() {
         sleep 5
       fi
       waited=$((waited + 5))
+      if _patrol_lease_gate; then continue 2; fi
       api_ensure_auth
       # An uncapped hold can last for hours, so the main loop is not sufficient.
       local tracking_now
@@ -2126,6 +2247,8 @@ patrol_camera() {
       _patrol_wait_for_camera_settle "$cam_id" "$cam_name" 30 || true
       startup_settle_pending=0
     fi
+    # A cue for the current slot sends no goto, so no write finds the lease.
+    if _patrol_lease_changed; then continue; fi
     local code goto_skipped=0
     # The skip flag must not outlive its cue, or a real goto loses its target state.
     if (( cue_in_progress && cue_no_goto )); then
@@ -2140,6 +2263,7 @@ patrol_camera() {
     fi
 
     case "$code" in
+      leased) continue ;;
       200|204)
         slot_dwell=$dwell
         if [[ -n "$slot" ]]; then
@@ -2219,6 +2343,7 @@ patrol_camera() {
       local poll_iv=$(( dwell_remaining < poll_interval_s ? dwell_remaining : poll_interval_s ))
       sleep "$poll_iv"
       dwell_remaining=$(( dwell_remaining - poll_iv ))
+      if _patrol_lease_gate; then continue 2; fi
 
       # Single camera state fetch for tracking check (fail-safe: hold position).
       local cam_state=""
@@ -2264,6 +2389,9 @@ patrol_camera() {
       fi
       _patrol_status_activity "$activity_active" "$_LAST_ACTIVITY_KNOWN"
 
+      # The requests of this poll can take many seconds.
+      if _patrol_lease_changed; then continue 2; fi
+
       # Check for external control during dwell (pan/tilt/zoom drift via /ptz/position).
       # Skip when live auto-tracking is enabled — the camera may have moved to track a
       # target, which is not external control.
@@ -2287,7 +2415,7 @@ patrol_camera() {
         fi
         if (( external_controlled == 0 )); then
           if (( dwell_drift_streak > 0 && _LAST_DRIFT_MAGNITUDE * 4 >= dwell_previous_drift * 3 )); then
-            _patrol_start_manual_hold
+            if ! _patrol_start_manual_hold; then continue 2; fi
             log "$cam_name" "info" "External control detected — holding patrol for ${manual_hold}s"
             _patrol_status_tick holding_manual
             dwell_drift_attempts=0

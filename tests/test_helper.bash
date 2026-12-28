@@ -34,3 +34,6 @@ assert_detected_without_failsafe() {
 # Keep the last-good-move files of each test out of /run.
 export GOOD_MOVE_DIR="${BATS_TEST_TMPDIR:-/nonexistent}/last-good-move"
 [[ -z "${BATS_TEST_TMPDIR:-}" ]] || mkdir -p "$GOOD_MOVE_DIR"
+
+# Keep the lease state of each test out of /run.
+export LEASE_DIR="${BATS_TEST_TMPDIR:-/nonexistent}/lease" MANUAL_DIR="${BATS_TEST_TMPDIR:-/nonexistent}/manual"

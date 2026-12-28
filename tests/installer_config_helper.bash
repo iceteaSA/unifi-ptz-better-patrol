@@ -107,3 +107,13 @@ unit_proxy_environment_probe() {
     [[ "$line" != UnsetEnvironment=* ]] || printf '%s\n' "$line"
   done < "$BATS_TEST_DIRNAME/../ptz-patrol.service"
 }
+
+installer_scripts_probe() (
+  set -e
+  umask 077
+  local -x INSTALL_DIR="$BATS_TEST_TMPDIR/scripts"
+  mkdir -p "$INSTALL_DIR"
+  get_file() { printf 'x\n' > "$2"; printf '%s ' "$1"; }
+  eval "$(installer_code_between '# Install script files' '# Install uninstall script')"
+  printf '__lease_mode=%s\n' "$(stat -c %a "$INSTALL_DIR/lease.sh")"
+)

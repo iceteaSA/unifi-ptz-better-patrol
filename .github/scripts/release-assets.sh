@@ -20,6 +20,7 @@ files=(
   install.sh
   uninstall.sh
   api.sh
+  lease.sh
   discover.sh
   patrol.sh
   ptz-patrol.sh

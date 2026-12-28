@@ -7,6 +7,8 @@
 # after the first camera list, so camera processes have no session to copy.
 # SUP_OFFLINE has "camera:request" pairs. The camera is DISCONNECTED in that
 # camera list request.
+# SUP_PTZ is a JSON object for the "ptz" field of each camera in the list.
+# SUP_TRACE_WRITES=1 also writes the PATCH requests to the trace.
 # SUP_LIST_401 is the number of the camera list request that gets HTTP 401.
 
 printf() {
@@ -75,18 +77,20 @@ jq() {
 }
 
 curl() {
-  local url="" out="" headers="" cookie="" jar="" write_code=0 code=200 body='{}' who
+  local url="" out="" headers="" cookie="" jar="" write_code=0 code=200 body='{}' who data=""
   while (( $# )); do
     case "$1" in
       -o) out=$2; shift ;;
       -D) headers=$2; shift ;;
       -c) jar=$2 cookie=${2%.new}; shift ;;
       -w) write_code=1; shift ;;
-      -X|-H|-b|-d|--header|--connect-timeout|--max-time|--data-binary) shift ;;
+      -d) data=$2; shift ;;
+      -X|-H|-b|--header|--connect-timeout|--max-time|--data-binary) shift ;;
       https://*) url=$1 ;;
     esac
     shift
   done
+  if [[ "${SUP_TRACE_WRITES:-0}" == 1 && -n "$data" ]]; then builtin printf 'patch %s %s\n' "${url##*/}" "$data" >> "$SUP_DIR/trace"; fi
   case "$url" in
     */api/auth/login)
       [[ -s "$SUP_DIR/main-cookie" ]] || builtin printf '%s' "$cookie" > "$SUP_DIR/main-cookie"
@@ -115,6 +119,7 @@ curl() {
       for (( number = 2; number <= ${SUP_CAMERAS:-1}; number++ )); do
         body="${body%]},{\"id\":\"cam$number\",\"name\":\"Cam$number\",\"state\":\"$state\",\"featureFlags\":{\"isPtz\":true}}]"
       done
+      if [[ -n "${SUP_PTZ:-}" ]]; then body=${body//'"featureFlags"'/"\"ptz\":$SUP_PTZ,\"featureFlags\""}; fi
       local pair part
       for pair in ${SUP_OFFLINE:-}; do
         [[ "${pair#*:}" == "$SUP_COUNT" ]] || continue
