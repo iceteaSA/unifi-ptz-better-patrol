@@ -44,3 +44,18 @@ setup() { auth_prepare; }
   [[ "$output" == *'__period logins=1'* ]]
   [[ "$output" == *'__due logins=2'* ]]
 }
+
+@test "a missing session file does not stop a process with strict shell options" {
+  # Only some Bash versions stop here, for example 5.2.37 of the recorder.
+  run bash -c '
+    set -euo pipefail
+    source "$1/api.sh"
+    _COOKIE_TEMP="$2/missing-cookie"; _AUTH_HEADERS_TEMP="$2/headers"
+    _SESSION_COOKIE=old; _SESSION_HEADERS=old
+    printf "TOKEN: a\nX-CSRF-Token: b\n" > "$_AUTH_HEADERS_TEMP"
+    api_save_session
+    printf "cookie=<%s> headers=<%s>\n" "$_SESSION_COOKIE" "$_SESSION_HEADERS"
+  ' strict "$BATS_TEST_DIRNAME/.." "$BATS_TEST_TMPDIR"
+  [ "$status" -eq 0 ]
+  [ "$output" = $'cookie=<> headers=<TOKEN: a\nX-CSRF-Token: b>' ]
+}

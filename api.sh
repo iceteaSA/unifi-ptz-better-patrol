@@ -519,8 +519,19 @@ api_save_session() {
   # A login in a command substitution cannot set _LAST_AUTH in this process.
   # After a failed login, _LAST_AUTH must stay 0, so that this process tries again.
   (( _AUTH_DELAY > 0 )) || _LAST_AUTH=$_AUTH_GOOD_AT
-  { _SESSION_COOKIE=$(< "$_COOKIE_TEMP"); } 2>/dev/null || _SESSION_COOKIE=""
-  { _SESSION_HEADERS=$(< "$_AUTH_HEADERS_TEMP"); } 2>/dev/null || _SESSION_HEADERS=""
+  _api_read_file _SESSION_COOKIE "$_COOKIE_TEMP"
+  _api_read_file _SESSION_HEADERS "$_AUTH_HEADERS_TEMP"
+}
+
+# Set a variable to the content of a file, or to empty if the file is not readable.
+# With "set -e", Bash 5.2.37 exits for $(< file) on a missing file, also before "||".
+# The main process would then stop for a lost session file.
+# Arguments: variable file
+_api_read_file() {
+  local content=""
+  { IFS= read -r -d '' content < "$2"; } 2>/dev/null || true
+  while [[ "$content" == *$'\n' ]]; do content=${content%$'\n'}; done
+  printf -v "$1" '%s' "$content"
 }
 
 # Start this process with the saved session, in its own files from api_init.

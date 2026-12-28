@@ -227,6 +227,7 @@ logs. `config.json.example` is the schema and gets copied to `config.json` on in
 - All function-local variables use `local`. Split declaration from command substitution
   (`local val; val=$(cmd)`) so exit codes aren't swallowed.
 - Always double-quote expansions.
+- Do not use `$(< file)` for a file that can be missing. With `set -e`, Bash 5.2.37 (the recorder) exits, also in `{ ...; } ||`. Use `_api_read_file`.
 - Read config through `cfg` / `jq -r '... // default'`. For a boolean, use the form in Config.
 - Log with `log "<tag>" "<level>" "<message>"` (levels `error|warn|info|debug`, filtered by
   `_LOG_LEVEL`). Tag is the camera name, or `api`/`main`. Never `echo` directly.
