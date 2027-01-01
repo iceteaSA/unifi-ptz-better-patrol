@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.12.0](https://github.com/iceteaSA/unifi-ptz-better-patrol/compare/v1.11.1...v1.12.0) (2027-01-01)
+
+
+### Features
+
+* schedule per-camera patrol preset orders ([#62](https://github.com/iceteaSA/unifi-ptz-better-patrol/issues/62)) ([9ef1d7b](https://github.com/iceteaSA/unifi-ptz-better-patrol/commit/9ef1d7b2d372e6941092a23d877c16e23506392c))
+
 ## [1.11.1](https://github.com/iceteaSA/unifi-ptz-better-patrol/compare/v1.11.0...v1.11.1) (2026-12-28)
 
 
