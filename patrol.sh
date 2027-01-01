@@ -635,6 +635,19 @@ _patrol_parse_constrain() {
   fi
 }
 
+_patrol_window_matches_time() {
+  local start=$1 end=$2 current=$3
+  if [[ "$start" > "$end" ]]; then
+    [[ ! "$current" < "$start" || "$current" < "$end" ]]
+  else
+    [[ ! "$current" < "$start" && "$current" < "$end" ]]
+  fi
+}
+
+_patrol_window_uses_previous_day() {
+  [[ "$1" > "$2" && "$3" < "$2" ]]
+}
+
 # Check if the current time falls within a patrol schedule window.
 # Arguments: schedule_start schedule_end schedule_days_json schedule_constrain_start_minute schedule_constrain_end_minute
 #   schedule_start/end: "HH:MM" strings (24h). Empty = no schedule (always active).
@@ -657,28 +670,8 @@ is_within_schedule() {
     return 0
   fi
 
-  # LC_ALL=C forces English day names regardless of system locale
   local now_hhmm; now_hhmm=$(date +%H:%M)
-  local is_overnight=0
-  [[ "$sched_start" > "$sched_end" ]] && is_overnight=1
-
-  # Determine which time portion we're in and check accordingly
-  local in_window=0
-  if (( is_overnight )); then
-    # Overnight window: e.g. 22:00-06:00
-    if [[ ! "$now_hhmm" < "$sched_start" || "$now_hhmm" < "$sched_end" ]]; then
-      in_window=1
-    fi
-  else
-    # Same-day window: e.g. 08:00-18:00
-    if [[ ! "$now_hhmm" < "$sched_start" && "$now_hhmm" < "$sched_end" ]]; then
-      in_window=1
-    fi
-  fi
-
-  if (( ! in_window )); then
-    return 1
-  fi
+  _patrol_window_matches_time "$sched_start" "$sched_end" "$now_hhmm" || return 1
 
   # Base-10 parsing keeps minutes 08 and 09 out of octal notation.
   local now_minute; now_minute="$((10#${now_hhmm##*:}))"
@@ -707,7 +700,7 @@ is_within_schedule() {
   # Check day-of-week if days are specified
   if [[ -n "$sched_days" && "$sched_days" != "null" ]]; then
     local check_day
-    if (( is_overnight )) && [[ "$now_hhmm" < "$sched_end" ]]; then
+    if _patrol_window_uses_previous_day "$sched_start" "$sched_end" "$now_hhmm"; then
       # Early-morning tail of an overnight window — check yesterday's day
       # because the window started the previous calendar day
       check_day=$(LC_ALL=C date -d "yesterday" +%a 2>/dev/null \
@@ -724,6 +717,114 @@ is_within_schedule() {
   fi
 
   return 0
+}
+
+# The caller keeps only valid orders so that slot boundaries need no JSON reads.
+_patrol_parse_orders() {
+  local rows row number reason
+  if ! rows=$(jq -r --arg camera_path "$path_mode" \
+      --slurpfile positions <(printf '%s' "${preset_positions:-[]}") \
+      --slurpfile discovery <(printf '%s' "${cam_discovery_json:-\{\}}") '
+    def clock: type == "string" and length == 5 and test("^([01][0-9]|2[0-3]):[0-5][0-9]$");
+    def integer: type == "number" and floor == .;
+    def seconds:
+      (if type == "string" then test("^[0-9]+$") else integer end)
+      and (tonumber | . >= 1 and . <= 9007199254740991);
+    def days:
+      type == "array" and all(.[]; type == "string" and length == 3 and
+        (ascii_downcase | test("^(mon|tue|wed|thu|fri|sat|sun)$")));
+    def invalid($number; $reason): ["invalid", $number, $reason];
+    ([$positions[0][].slot, $discovery[0].presets[]?.slot]) as $known
+    | if type != "array" then ["invalid-list"] else
+      to_entries[] | (.key + 1) as $number | .value
+      | if type != "object" then invalid($number; "expected an object")
+        elif ((.start | clock) and (.end | clock)) | not then
+          invalid($number; "expected start and end in HH:MM")
+        elif .start == .end then invalid($number; "start and end are the same")
+        elif (.preset_slots | type == "array" and length > 0) | not then
+          invalid($number; "preset_slots must be a non-empty array")
+        else
+          (.preset_slots | map(if integer then floor else . end)) as $slots
+          | [$slots[] as $slot | select(($slot | integer and . >= 0 | not) or ($known | index($slot)) == null) | $slot] as $unknown
+          | (.path_mode // $camera_path) as $path
+          | (if .preset_dwell_seconds == null then {} else .preset_dwell_seconds end) as $dwells
+          | if ($unknown | length) > 0 then invalid($number; "unknown preset slot \($unknown[0] | tojson)")
+            elif .days != null and (.days | days | not) then invalid($number; "invalid days")
+            elif (.path_mode != null and .path_mode != "loop" and .path_mode != "pingpong") then
+              invalid($number; "invalid path_mode")
+            elif .dwell_seconds != null and (.dwell_seconds | seconds | not) then
+              invalid($number; "invalid dwell_seconds")
+            elif ($dwells | type == "object" and all(to_entries[];
+                .key as $key | (($slots | map(tostring) | index($key)) != null) and (.value | seconds))) | not then
+              invalid($number; "invalid preset_dwell_seconds")
+            else
+              (if (.name | type) == "string" and .name != "" then (.name | gsub("[[:cntrl:]]"; " "))
+               else "\(.start)-\(.end)" end) as $order_name
+              | (if $path == "pingpong" then $slots + ($slots[1:-1] | reverse) else $slots end) as $route
+              | [$number, .start, .end, (if .days == null then "*" else (.days | map(ascii_downcase) | join(",")) end),
+                 $order_name, ($route | join(" ")), (.dwell_seconds // "" | if . == "" then . else tonumber | floor end),
+                 ($dwells | to_entries | map("\(.key):\(.value | tonumber | floor)") | join(" "))]
+            end
+        end
+      end | map(tostring) | join("\u001f")
+  ' <<< "$orders_config"); then
+    log "$cam_name" "warn" "Invalid preset_orders: cannot read windows; ignoring"
+    return 0
+  fi
+  while IFS= read -r row; do
+    case "$row" in
+      invalid-list) log "$cam_name" "warn" "Invalid preset_orders: expected an array; ignoring" ;;
+      invalid$'\x1f'*)
+        IFS=$'\x1f' read -r _ number reason <<< "$row"
+        log "$cam_name" "warn" "Invalid preset_orders window $number: $reason; ignoring" ;;
+      ?*) order_rows+=("$row") ;;
+    esac
+  done <<< "$rows"
+}
+
+# Apply a new order only when the next normal goto can run.
+_patrol_apply_order() {
+  local clock hhmm weekday day row number start end days label route window_dwell dwells
+  local selected=0 pair slot_list
+  local -a weekdays=(sun mon tue wed thu fri sat sun) dwell_pairs=()
+  LC_ALL=C printf -v clock '%(%H:%M %u)T' -1
+  read -r hhmm weekday <<< "$clock"
+  for row in "${order_rows[@]}"; do
+    IFS=$'\x1f' read -r number start end days label route window_dwell dwells <<< "$row"
+    _patrol_window_matches_time "$start" "$end" "$hhmm" || continue
+    if [[ "$days" != '*' ]]; then
+      day=${weekdays[weekday]}
+      if _patrol_window_uses_previous_day "$start" "$end" "$hhmm"; then
+        day=${weekdays[weekday-1]}
+      fi
+      [[ ",$days," == *",$day,"* ]] || continue
+    fi
+    selected=$number
+    break
+  done
+  (( order_current != selected )) || return 0
+
+  # A hold can outlast the schedule window checked at the start of the loop.
+  is_within_schedule "$sched_start" "$sched_end" "$sched_days" "$sched_constrain_start_minute" "$sched_constrain_end_minute" || return 1
+  order_current=$selected
+  order_dwells=()
+  order_dwell=""
+  if (( selected )); then
+    IFS=' ' read -r -a presets <<< "$route"
+    order_dwell=$window_dwell
+    IFS=' ' read -r -a dwell_pairs <<< "$dwells"
+    for pair in "${dwell_pairs[@]}"; do
+      order_dwells["${pair%%:*}"]=${pair#*:}
+    done
+  else
+    label=normal
+    presets=("${normal_presets[@]}")
+  fi
+  idx=0
+  step_repeated=0
+  slot=${presets[0]}
+  printf -v slot_list '%s,' "${presets[@]}"
+  log "$cam_name" "info" "Patrol order changed to $label (${slot_list%,})"
 }
 
 # ---------------------------------------------------------------------------
@@ -1672,8 +1773,14 @@ patrol_camera() {
   (( poll_interval_s < 2 )) && poll_interval_s=2
   local camera_settle_seconds=$settle_seconds camera_poll_interval_s=$poll_interval_s
   local slot_dwell=$dwell
-  local path_mode path_info=""
-  path_mode=$(printf '%s' "$cam_config" | jq -r 'if .path_mode == null then "loop" else .path_mode end')
+  local path_mode path_info="" path_config orders_config
+  path_config=$(jq -r '
+    (if .path_mode == null then "loop" else .path_mode end),
+    (if .preset_orders == null then [] else .preset_orders end | tojson)
+  ' <<< "$cam_config")
+  path_mode=${path_config%$'\n'*}
+  while [[ "$path_mode" == *$'\n' ]]; do path_mode=${path_mode%$'\n'}; done
+  orders_config=${path_config##*$'\n'}
   case "$path_mode" in
     loop) ;;
     pingpong) path_info=" path=pingpong" ;;
@@ -1790,6 +1897,14 @@ patrol_camera() {
   local preset_positions preset_read_at preset_extra_at=-3600
   printf -v preset_read_at '%(%s)T' -1
   preset_positions=$(api_get_preset_positions "$cam_id")
+
+  local -a order_rows=() normal_presets=()
+  local -A order_dwells=()
+  local order_current=0 order_dwell=""
+  if [[ "$orders_config" != '[]' ]]; then
+    _patrol_parse_orders
+    normal_presets=("${presets[@]}")
+  fi
 
   local -a cue_camera_ids=() cue_slots=() cue_types=() cue_holds=() cue_cooldowns=() cue_names=() cue_until=() cue_zones=()
   local -A cue_zone_labels=()
@@ -2334,6 +2449,9 @@ patrol_camera() {
     fi
     # A cue for the current slot sends no goto, so no write finds the lease.
     if _patrol_lease_changed; then continue; fi
+    if (( cue_in_progress == 0 && ${#order_rows[@]} )); then
+      _patrol_apply_order || continue
+    fi
     local code goto_skipped=0
     # The skip flag must not outlive its cue, or a real goto loses its target state.
     if (( cue_in_progress && cue_no_goto )); then
@@ -2353,6 +2471,9 @@ patrol_camera() {
         slot_dwell=$dwell
         if [[ -n "$slot" ]]; then
           slot_dwell=${preset_dwells[$slot]:-$dwell}
+          if (( order_current )); then
+            slot_dwell=${order_dwells[$slot]:-${order_dwell:-$slot_dwell}}
+          fi
         fi
         (( cue_in_progress == 0 )) || slot_dwell=$cue_hold
         local slot_max_settle=$(( slot_dwell / 2 ))

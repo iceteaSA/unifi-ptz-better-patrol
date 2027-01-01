@@ -204,6 +204,39 @@ Apply changes:
 systemctl restart ptz-patrol.service
 ```
 
+### Preset Orders
+
+Set `preset_orders` in a camera override to change the patrol path by time of day.
+For example, use these paths on a recorder set to South African Standard Time:
+
+```json
+"preset_orders": [
+  {"name": "day", "start": "06:30", "end": "18:30", "preset_slots": [0, 3, 0, 3, 1, 0, 3, 0, 3, 2], "dwell_seconds": 10, "path_mode": "loop"},
+  {"name": "night", "start": "18:30", "end": "06:30", "preset_slots": [0, 2, 3, 0, 2, 3, 0, 2, 3, 1], "dwell_seconds": 10, "path_mode": "loop"}
+]
+```
+
+Patrol checks the windows in list order and uses the first one in effect.
+Use different start and end times in 24-hour `HH:MM` in the recorder's local time.
+Patrol includes the start time. It does not include the end time.
+
+If `start` is after `end`, the window continues into the next day.
+Optional `days` uses the same three-letter day names as `schedule`. Specify the day the window starts.
+Without `days`, the window applies on all days.
+
+`preset_slots` must list a minimum of one preset on the camera. You can list a slot more than one time.
+Optional `dwell_seconds`, `preset_dwell_seconds`, and `path_mode` override the camera settings for the window.
+Patrol uses the dwell for a slot in the window first, then the window dwell. If the window gives no dwell, patrol uses the camera dwell for that slot.
+
+Home-between-cycles keeps the camera timing. Set `path_mode` to `"loop"` to replace the camera's `"pingpong"` path.
+
+When the order changes, patrol starts at the first slot of the new order. It does not stop a dwell, hold, or cue.
+A change between orders does not cause a service restart.
+A schedule pause stops patrol. If no window is in effect, patrol uses the usual order.
+
+Patrol logs `Patrol order changed to <name or window> (<slots>)` one time for each change. If there is no `name`, the log shows the time range.
+Patrol checks windows at startup and logs one warning for each invalid window. It does not use invalid windows.
+
 ### Fixed-Camera Cues
 
 Set `camera_overrides.<ptz id>.cues` to send a PTZ to a preset when a fixed camera detects a smart type:
