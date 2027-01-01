@@ -238,6 +238,10 @@ for (( i = 0; i < count; i++ )); do
   [[ "$preset_dwell" != "null" ]] || preset_dwell=none
   echo "    preset_dwell_seconds:       $preset_dwell"
   echo "    path_mode:                  $(echo "$cam_config" | jq -r '.path_mode // "loop"')"
+  order_config=$(jq -c 'select(.preset_orders != null and .preset_orders != []) | .preset_orders' <<< "$cam_config")
+  if [[ -n "$order_config" ]]; then
+    echo "    preset_orders:              $order_config"
+  fi
   cue_config=$(jq -c '.cues // []' <<< "$cam_config")
   if [[ "$cue_config" != '[]' && -z "$cue_cameras" ]]; then
     cue_cameras=$(api_get_with_retry /cameras 2 3) || cue_cameras='[]'
